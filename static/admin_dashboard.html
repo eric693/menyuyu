@@ -4970,7 +4970,7 @@ async function saveCoupon() {
   const url    = id ? `/admin/api/coupons/${id}` : '/admin/api/coupons';
   const method = id ? 'PATCH' : 'POST';
   try {
-    const res  = await fetch(url, { method, headers: H, body: JSON.stringify(payload) });
+    const res  = await fetch(url, { method, headers: { ...H, 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
     const data = await res.json();
     if (data.success || data.coupon) { closeCouponModal(); loadCoupons(); }
     else alert(data.error || '儲存失敗');

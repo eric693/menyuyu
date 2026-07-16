@@ -1300,8 +1300,9 @@ def flex_admin_notify(booking) -> dict:
                               'contents': [{'type': 'text', 'text': '新預約通知',
                                             'size': 'xs', 'color': '#ffffff', 'weight': 'bold'}]},
                              {'type': 'filler'},
-                             {'type': 'text', 'text': created,
-                              'size': 'xs', 'color': '#66AAAA', 'gravity': 'center'},
+                             {'type': 'text', 'text': created, 'flex': 0,
+                              'size': 'xs', 'color': '#66AAAA', 'gravity': 'center',
+                              'align': 'end'},
                          ]},
                          # 顧客姓名
                          {'type': 'text', 'text': booking.customer_name,
@@ -2001,6 +2002,98 @@ def check_segments_availability(room_id, date, segments, exclude_id=None):
     return True, None
 
 
+def _segment_fills_gap(room, date, start_time, end_time):
+    """判斷時段是否已填滿一段被夾住的空檔。
+
+    若時段前後相鄰的 30 分鐘都不可預約（已預約 / 清潔緩衝 / 封鎖 /
+    非開放時間 / 超出 08:00–22:00 格線），代表使用者不可能再選更長，
+    此時豁免最低預約時數限制，讓孤立的短空檔仍可被預約。"""
+    def m(t): h, mn = map(int, t.split(':')); return h*60+mn
+    def t(mins): return f'{mins//60:02d}:{mins%60:02d}'
+    open_periods = _get_open_periods(room, date)
+
+    def side_unavailable(s, e):
+        if s < 8 * 60 or e > 22 * 60:
+            return True
+        if open_periods and not any(
+                m(p['start']) <= s and e <= m(p['end']) for p in open_periods):
+            return True
+        return not check_availability(room.id, date, t(s), t(e))
+
+    s, e = m(start_time), m(end_time)
+    return side_unavailable(s - 30, s) and side_unavailable(e, e + 30)
+
+
+def _within_open_periods(room, date_str, start_time, end_time):
+    """檢查時段是否完全落在該房間當日開放時段內（未設定 time_config 則不限制）。"""
+    if not room or not room.time_config:
+        return True
+    def m(t): h, mn = map(int, t.split(':')); return h*60+mn
+    s, e = m(start_time), m(end_time)
+    return any(m(p['start']) <= s and e <= m(p['end'])
+               for p in _get_open_periods(room, date_str))
+
+
+def _restore_booking_benefits(b):
+    """取消預約時退還優惠券、扣回已發放的點數（呼叫端負責 commit）。"""
+    try:
+        if b.coupon_code and (b.discount_amount or 0) > 0:
+            for code in b.coupon_code.split('+'):
+                code = code.strip()
+                if not code or code.startswith('VIP'):
+                    continue
+                c = Coupon.query.filter_by(code=code).first()
+                if c and (c.used_count or 0) > 0:
+                    c.used_count -= 1
+            for mc in MemberCoupon.query.filter_by(booking_id=b.id, is_used=True).all():
+                mc.is_used = False
+                mc.used_at = None
+                mc.booking_id = None
+    except Exception as e:
+        print(f'[cancel coupon restore error] {e}')
+    try:
+        earned = PointTransaction.query.filter_by(booking_id=b.id, type='earn').all()
+        total = sum(t.points or 0 for t in earned)
+        if total > 0:
+            member = Member.query.get(earned[0].member_id)
+            if member:
+                member.points = max(0, (member.points or 0) - total)
+                db.session.add(PointTransaction(
+                    member_id=member.id, type='adjust', points=-total,
+                    amount=b.total_price or 0,
+                    description=f'預約取消扣回 #{b.booking_number}',
+                    booking_id=b.id))
+    except Exception as e:
+        print(f'[cancel points restore error] {e}')
+
+
+def _award_booking_points(b):
+    """發放預約點數（同一筆訂單只發一次，confirm / complete 共用）。"""
+    try:
+        if PointTransaction.query.filter_by(booking_id=b.id, type='earn').first():
+            return
+        _per = float(SiteContent.get('points_per_amount') or '10') or 10
+        _base = max(0, int((b.total_price or 0) // _per))
+        if _base > 0:
+            member = Member.query.filter_by(phone=b.customer_phone).first()
+            if not member and b.customer_email:
+                member = Member.query.filter_by(email=b.customer_email).first()
+            if member:
+                _tier = _calc_member_tier(member)
+                _rate = _get_tier_pts_rate(_tier)
+                earned = max(0, int(_base * _rate))
+                member.points = (member.points or 0) + earned
+                tier_label = {'normal': '一般', 'silver': '銀卡', 'gold': '金卡', 'platinum': '白金'}.get(_tier, '')
+                db.session.add(PointTransaction(
+                    member_id=member.id, type='earn', points=earned,
+                    amount=b.total_price or 0,
+                    description=f'預約確認 #{b.booking_number}（{tier_label} x{_rate}）',
+                    booking_id=b.id))
+                db.session.commit()
+    except Exception as _pe:
+        print(f'[points earn error] {_pe}')
+
+
 def get_booked_slots(room_id, date):
     def _add_min(t, mins):
         if not mins: return t
@@ -2200,15 +2293,24 @@ def create_booking():
             if not ok:
                 return jsonify({'error': f'時段 {conflict["start"]}–{conflict["end"]} 已被預約，請選擇其他時間'}), 400
 
+            # 開放時段檢查（後台 time_config）
+            for s in segments:
+                if not _within_open_periods(room, data['date'], s['start'], s['end']):
+                    return jsonify({'error': f'時段 {s["start"]}–{s["end"]} 不在開放時段內，請重新選擇'}), 400
+
             dur = sum((_m(s['end']) - _m(s['start'])) for s in segments) / 60
 
-            # 用 total_hours（前台傳來的拆單總時數）或當段 dur 取較大值
-            total_hours = float(data.get('total_hours') or dur)
+            # 用 total_hours（前台傳來的拆單總時數）或當段 dur 取較大值，上限 24 小時
+            total_hours = min(max(float(data.get('total_hours') or dur), dur), 24)
 
             min_h = float(room.min_hours or 1.0)
             if min_h > 0 and total_hours < min_h:
-                min_disp = int(min_h) if min_h == int(min_h) else min_h
-                return jsonify({'error': f'此會議室最少需預約 {min_disp} 小時，目前共選 {round(total_hours*60)} 分鐘'}), 400
+                # 豁免：所選時段已填滿被夾住的空檔（前後都不可預約）
+                fills_gap = all(_segment_fills_gap(room, data['date'], s['start'], s['end'])
+                                for s in segments)
+                if not fills_gap:
+                    min_disp = int(min_h) if min_h == int(min_h) else min_h
+                    return jsonify({'error': f'此會議室最少需預約 {min_disp} 小時，目前共選 {round(total_hours*60)} 分鐘'}), 400
 
             start_time    = segments[0]['start']
             end_time      = segments[-1]['end']
@@ -2217,11 +2319,14 @@ def create_booking():
             segments = None
             if not check_availability(room.id, data['date'], data['start_time'], data['end_time']):
                 return jsonify({'error': '此時段已被預約，請選擇其他時間'}), 400
+            if not _within_open_periods(room, data['date'], data['start_time'], data['end_time']):
+                return jsonify({'error': '此時段不在開放時段內，請重新選擇'}), 400
 
             dur = (_m(data['end_time']) - _m(data['start_time'])) / 60
 
             min_h = float(room.min_hours or 1.0)
-            if min_h > 0 and dur < min_h:
+            if min_h > 0 and dur < min_h and not _segment_fills_gap(
+                    room, data['date'], data['start_time'], data['end_time']):
                 min_disp = int(min_h) if min_h == int(min_h) else min_h
                 return jsonify({'error': f'此會議室每次最少預約 {min_disp} 小時'}), 400
 
@@ -2271,6 +2376,8 @@ def create_booking():
         _coupon_code = (data.get('coupon_code') or '').strip().upper()
         if _coupon_code:
             _c = Coupon.query.filter_by(code=_coupon_code, is_active=True).first()
+            if not _c:
+                return jsonify({'error': '優惠碼不存在或已停用'}), 400
             if _c:
                 # min_tier check
                 if _c.min_tier:
@@ -2302,22 +2409,31 @@ def create_booking():
                     if _bk_start and not (_c.valid_time_from <= _bk_start <= _c.valid_time_to):
                         return jsonify({'success': False, 'error': f'此優惠券僅限 {_c.valid_time_from}–{_c.valid_time_to} 時段使用'}), 400
                 today_str = tw_now().strftime('%Y-%m-%d')
-                _ok = (not _c.start_date or today_str >= _c.start_date) and \
-                      (not _c.end_date or today_str <= _c.end_date) and \
-                      (not _c.max_uses or _c.used_count < _c.max_uses) and \
-                      (not _c.min_spend or original_price >= _c.min_spend)
-                if _ok:
-                    _mc = MemberCoupon.query.filter_by(
-                        member_id=session.get('member_id'), coupon_id=_c.id).first()
-                    if _mc and not _mc.is_used:
-                        if _c.discount_type == 'percent':
-                            _coupon_disc = round(price * (_c.discount_value / 100))
-                        else:
-                            _coupon_disc = min(int(_c.discount_value), price)
-                        discount_amount += _coupon_disc
-                        price = max(0, price - _coupon_disc)
-                        coupon_code = (_coupon_code if not coupon_code
-                                       else coupon_code + '+' + _coupon_code)
+                # 不符合條件時明確回報，避免默默以原價成立訂單
+                if _c.start_date and today_str < _c.start_date:
+                    return jsonify({'error': f'優惠券 {_c.start_date} 才開始'}), 400
+                if _c.end_date and today_str > _c.end_date:
+                    return jsonify({'error': '優惠券已過期'}), 400
+                if _c.max_uses and _c.used_count >= _c.max_uses:
+                    return jsonify({'error': '優惠券已達使用上限'}), 400
+                if _c.min_spend and original_price < _c.min_spend:
+                    return jsonify({'error': f'此優惠券需單筆消費滿 NT${int(_c.min_spend)} 才可使用'}), 400
+                _mc = MemberCoupon.query.filter_by(
+                    member_id=session.get('member_id'), coupon_id=_c.id).first()
+                if _mc and _mc.is_used:
+                    return jsonify({'error': '您已使用過此優惠券'}), 400
+                if not _mc and session.get('member_id'):
+                    # 直接輸入優惠碼視同領取，自動加入會員帳戶
+                    db.session.add(MemberCoupon(
+                        member_id=session['member_id'], coupon_id=_c.id))
+                if _c.discount_type == 'percent':
+                    _coupon_disc = round(price * (_c.discount_value / 100))
+                else:
+                    _coupon_disc = min(int(_c.discount_value), price)
+                discount_amount += _coupon_disc
+                price = max(0, price - _coupon_disc)
+                coupon_code = (_coupon_code if not coupon_code
+                               else coupon_code + '+' + _coupon_code)
 
         line_uid = data.get('line_user_id', '')
         if not line_uid and data.get('phone'):
@@ -2449,6 +2565,7 @@ def member_cancel_booking(bid):
     except Exception:
         pass
     b.status = 'cancelled'
+    _restore_booking_benefits(b)
     db.session.commit()
     # 通知
     try:
@@ -2692,20 +2809,26 @@ def flex_select_slot(room_name: str, date_str: str,
         if date_str == today_str:
             advance_cutoff_min = now_tw.hour * 60 + now_tw.minute + advance_minutes
 
-    # 產生時段按鈕（以小時為單位，8:00~22:00 = 14 個整點）
+    # 產生時段按鈕（長度依房間最低預約時數，範圍 8:00~22:00，與網頁一致）
+    import math as _math
+    _room_obj = Room.query.get(room_id)
+    _span = max(1, int(_math.ceil(float((_room_obj.min_hours if _room_obj else 1) or 1))))
     slot_rows = []
-    for h in range(8, 21):
+    for h in range(8, 23 - _span):
         s_idx = (h - 8) * 2
-        e_idx = s_idx + 2
+        e_idx = s_idx + _span * 2
         is_cleaning = any(i in cleaning_set and i not in booked_set for i in range(s_idx, e_idx))
         is_blocked  = any(i in blocked for i in range(s_idx, e_idx))
         # 提前時間檢查：此小時的開始分鐘數 < 截止時間
         is_too_soon = (advance_cutoff_min >= 0 and h * 60 < advance_cutoff_min)
         start_t = f'{h:02d}:00'
-        end_t   = f'{h+1:02d}:00'
+        end_t   = f'{h+_span:02d}:00'
+        is_closed = not _within_open_periods(_room_obj, date_str, start_t, end_t)
         label   = f'{start_t} – {end_t}'
-        if is_blocked or is_too_soon:
-            if is_cleaning:
+        if is_blocked or is_too_soon or is_closed:
+            if is_closed:
+                tag_text, tag_color, txt_color = '未開放', '#DDDDDD', '#888888'
+            elif is_cleaning:
                 tag_text, tag_color, txt_color = '清潔中', '#80B8B8', '#2A6B6B'
             elif is_too_soon:
                 tag_text, tag_color, txt_color = '太早預約', '#F5D0A9', '#B85C00'
@@ -3124,6 +3247,27 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
                 flex_select_slot(sess['room_name'], sess['date'], booked, sess['room_id'], adv)
             ])
             return True
+        # 開放時段檢查（與網頁一致）
+        if not _within_open_periods(room_obj, sess['date'], start_t, end_t):
+            booked = get_booked_slots(sess['room_id'], sess['date'])
+            reply_line(rtok, [
+                flex_not_found('此時段不在開放時段內', '請選擇其他時段'),
+                flex_select_slot(sess['room_name'], sess['date'], booked, sess['room_id'], adv)
+            ])
+            return True
+        # 最低預約時數檢查（被夾住的短空檔可豁免，與網頁一致）
+        _min_h = float((room_obj.min_hours if room_obj else 0) or 0)
+        def _lm(t): _h, _mn = map(int, t.split(':')); return _h*60+_mn
+        _dur_h = (_lm(end_t) - _lm(start_t)) / 60
+        if _min_h > 0 and _dur_h < _min_h and not _segment_fills_gap(
+                room_obj, sess['date'], start_t, end_t):
+            _min_disp = int(_min_h) if _min_h == int(_min_h) else _min_h
+            booked = get_booked_slots(sess['room_id'], sess['date'])
+            reply_line(rtok, [
+                flex_not_found(f'此會議室最少需預約 {_min_disp} 小時', '請選擇較長的時段'),
+                flex_select_slot(sess['room_name'], sess['date'], booked, sess['room_id'], adv)
+            ])
+            return True
         sess['step']       = 'input_name'
         sess['start_time'] = start_t
         sess['end_time']   = end_t
@@ -3192,11 +3336,20 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
                 '請重新開始預約，輸入「預約」繼續')])
             return True
 
-        # 計算費用
+        # 計算費用（含 VIP 鼎極卡自動折扣，與網頁預約一致）
         sh, sm = map(int, sess['start_time'].split(':'))
         eh, em = map(int, sess['end_time'].split(':'))
         dur   = (eh * 60 + em - sh * 60 - sm) / 60
-        price = int(dur * sess.get('hourly_rate', 0))
+        original = max(0, int(dur * sess.get('hourly_rate', 0)))
+        price = original
+        _cp_code, _cp_disc = '', 0
+        _vip_m = Member.query.filter_by(phone=sess['phone']).first() or \
+                 Member.query.filter_by(line_user_id=uid).first()
+        _vip_pct = (_vip_m.vip_discount or 0) if _vip_m else 0
+        if _vip_pct > 0:
+            _cp_disc = round(original * (1 - _vip_pct / 100))
+            price = max(0, price - _cp_disc)
+            _cp_code = f'VIP鼎極卡{_vip_pct}折'
 
         # 建立預約
         booking = Booking(
@@ -3211,6 +3364,9 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
             end_time        = sess['end_time'],
             duration        = dur,
             total_price     = price,
+            original_price  = original,
+            coupon_code     = _cp_code,
+            discount_amount = _cp_disc,
             attendees       = 1,
             purpose         = 'LINE 預約',
             note            = '',
@@ -3593,6 +3749,9 @@ def _handle_line_text(uid, rtok, text):
         if b.status == 'cancelled':
             reply_line(rtok, [flex_not_found('此預約已取消', '如有疑問請聯繫管理員')])
             return
+        if b.status == 'completed':
+            reply_line(rtok, [flex_not_found('已完成的預約無法取消', '如有疑問請聯繫管理員')])
+            return
         from datetime import datetime as _dt, timezone as _tz2, timedelta as _td2
         try:
             booking_dt = _dt.strptime(f"{b.date} {b.start_time}", '%Y-%m-%d %H:%M')
@@ -3606,6 +3765,7 @@ def _handle_line_text(uid, rtok, text):
             reply_line(rtok, [flex_not_found('取消失敗', '無法解析預約時間，請聯繫管理員處理')])
             return
         b.status = 'cancelled'
+        _restore_booking_benefits(b)
         db.session.commit()
         reply_line(rtok, [flex_booking_cancel(b)])
         try:
@@ -3894,6 +4054,7 @@ def admin_add_room():
                  description=d.get('description',''),
                  amenities=json.dumps(amenities, ensure_ascii=False),
                  floor=d.get('floor',''), photo_url=d.get('photo_url',''),
+                 photos=(json.dumps([d['photo_url']]) if d.get('photo_url') else None),
                  is_active=d.get('is_active', True))
         db.session.add(r)
         db.session.commit()
@@ -3910,9 +4071,25 @@ def admin_update_room(rid):
     d = request.get_json() or {}
     try:
         for f in ['name','room_type','capacity','capacity_min','hourly_rate','min_hours','cleaning_buffer',
-                  'advance_minutes','description','floor','photo_url','is_active','sort_order','time_config']:
+                  'advance_minutes','description','floor','is_active','sort_order','time_config']:
             if f in d:
                 setattr(room, f, d[f])
+        # 封面照片：同步進 photos 陣列並設為封面（前台以 photos 為準）
+        if 'photo_url' in d:
+            new_url = (d['photo_url'] or '').strip()
+            if new_url:
+                photos = room.get_photos()
+                if new_url in photos:
+                    room.cover_index = photos.index(new_url)
+                elif len(photos) < 5:
+                    photos.append(new_url)
+                    room.cover_index = len(photos) - 1
+                else:
+                    photos[room.cover_index or 0] = new_url
+                room.photos = json.dumps(photos, ensure_ascii=False)
+                room.photo_url = room.get_cover()
+            else:
+                room.photo_url = ''
         if 'amenities' in d:
             amenities = d['amenities'] if isinstance(d['amenities'], list) else []
             room.amenities = json.dumps(amenities, ensure_ascii=False)
@@ -4152,6 +4329,7 @@ def admin_cancel_booking(bid):
     if b.status == 'completed':
         return jsonify({'error': '已完成的預約無法取消'}), 400
     b.status = 'cancelled'
+    _restore_booking_benefits(b)
     db.session.commit()
     if b.line_user_id:
         push_line(b.line_user_id, [flex_booking_cancel(b)])
@@ -4177,6 +4355,8 @@ def admin_complete_booking(bid):
         return jsonify({'error': '已取消的預約無法標記為完成'}), 400
     b.status = 'completed'
     db.session.commit()
+    # 點數累積（若確認階段已發放則不重複）
+    _award_booking_points(b)
     return jsonify({'success': True})
 
 
@@ -4189,28 +4369,8 @@ def admin_confirm_booking(bid):
         return jsonify({'error': '只有待審核的預約可以確認'}), 400
     b.status = 'confirmed'
     db.session.commit()
-    # 點數累積：依後台比率 × 會員等級倍率計算
-    try:
-        _per = float(SiteContent.get('points_per_amount') or '10') or 10
-        _base = max(0, int((b.total_price or 0) // _per))
-        if _base > 0:
-            member = Member.query.filter_by(phone=b.customer_phone).first()
-            if not member and b.customer_email:
-                member = Member.query.filter_by(email=b.customer_email).first()
-            if member:
-                _tier = _calc_member_tier(member)
-                _rate = _get_tier_pts_rate(_tier)
-                earned = max(0, int(_base * _rate))
-                member.points = (member.points or 0) + earned
-                tier_label = {'normal': '一般', 'silver': '銀卡', 'gold': '金卡', 'platinum': '白金'}.get(_tier, '')
-                db.session.add(PointTransaction(
-                    member_id=member.id, type='earn', points=earned,
-                    amount=b.total_price or 0,
-                    description=f'預約確認 #{b.booking_number}（{tier_label} x{_rate}）',
-                    booking_id=b.id))
-                db.session.commit()
-    except Exception as _pe:
-        print(f'[points earn error] {_pe}')
+    # 點數累積：依後台比率 × 會員等級倍率計算（同單不重複發放）
+    _award_booking_points(b)
     # 發送確認通知
     try:
         if b.line_user_id:
@@ -5680,10 +5840,41 @@ def coupon_validate():
         return jsonify({'valid': False, 'error': '優惠券已達使用上限'}), 400
     # 登入會員：確認是否已領取、是否已用過
     mid = session.get('member_id')
+    member = Member.query.get(mid) if mid else None
     if mid:
         mc = MemberCoupon.query.filter_by(member_id=mid, coupon_id=c.id).first()
         if mc and mc.is_used:
             return jsonify({'valid': False, 'error': '您已使用過此優惠券'}), 400
+    # 會員等級限制（與訂單建立時的檢查一致）
+    if c.min_tier:
+        _tier = _calc_member_tier(member) if member else 'normal'
+        _order = {'normal': 0, 'silver': 1, 'gold': 2, 'platinum': 3}
+        if _order.get(_tier, 0) < _order.get(c.min_tier, 0):
+            _label = {'silver': '銀卡', 'gold': '金卡', 'platinum': '白金'}.get(c.min_tier, c.min_tier)
+            return jsonify({'valid': False, 'error': f'此優惠券限{_label}以上會員使用'}), 400
+    # 首次預約限定
+    if c.first_booking_only and member:
+        _conds = []
+        if member.phone: _conds.append(Booking.customer_phone == member.phone)
+        if member.email: _conds.append(Booking.customer_email == member.email)
+        if _conds:
+            from sqlalchemy import or_ as _or
+            _existing = Booking.query.filter(_or(*_conds)).filter(
+                Booking.status != 'cancelled').count()
+            if _existing > 0:
+                return jsonify({'valid': False, 'error': '此優惠券僅限首次預約使用'}), 400
+    # 限定會議室
+    _room_id = request.args.get('room_id', '').strip()
+    if c.room_ids and _room_id:
+        _allowed = [r.strip() for r in c.room_ids.split(',') if r.strip()]
+        if _room_id not in _allowed:
+            return jsonify({'valid': False, 'error': '此優惠券不適用於所選會議室'}), 400
+    # 限定使用時段
+    _start_t = request.args.get('start_time', '').strip()
+    if c.valid_time_from and c.valid_time_to and _start_t:
+        if not (c.valid_time_from <= _start_t <= c.valid_time_to):
+            return jsonify({'valid': False,
+                            'error': f'此優惠券僅限 {c.valid_time_from}–{c.valid_time_to} 時段使用'}), 400
     # 最低消費驗證
     if c.min_spend and amount > 0 and amount < c.min_spend:
         return jsonify({'valid': False,

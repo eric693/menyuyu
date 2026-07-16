@@ -2297,7 +2297,7 @@ footer {
       <p class="hero-desc" id="hero-desc">提供多種類型空間，彈性時段預約，滿足各種商務需求。加入會員，享有專屬優惠與點數回饋。</p>
       <div style="display:flex;gap:12px;margin-bottom:32px;flex-wrap:wrap;">
         <button class="hp-btn-primary" onclick="requireLogin(() => scrollToBooking())">立即預約空間</button>
-        <button class="hp-btn-outline" onclick="openAuthModal('login')">立即登入／申辦會員</button>
+        <button class="hp-btn-outline" id="hero-login-btn" onclick="openAuthModal('login')">立即登入／申辦會員</button>
       </div>
       <div class="hero-meta">
         <div class="meta-row"><div class="meta-dot"></div><span id="meta-hours">週一至週五 08:00 – 22:00</span></div>
@@ -2307,8 +2307,8 @@ footer {
 
     <!-- Hero right: stats + features visual card -->
     <div class="hero-visual-card">
-      <div class="hvc-title">空間概覽</div>
-      <div class="hvc-stat-row" id="hvc-stat-row">
+      <div class="hvc-title" style="display:none;">空間概覽</div>
+      <div class="hvc-stat-row" id="hvc-stat-row" style="display:none;">
         <div class="hvc-stat"><div class="hvc-stat-val" id="hvc-stat-rooms">—</div><div class="hvc-stat-lbl">可用空間</div></div>
         <div class="hvc-stat"><div class="hvc-stat-val">24h</div><div class="hvc-stat-lbl">線上預約</div></div>
         <div class="hvc-stat"><div class="hvc-stat-val" id="hvc-stat-pts">—</div><div class="hvc-stat-lbl">會員點數</div></div>
@@ -4206,6 +4206,15 @@ function commitSelection() {
   showSelectionBar();
 }
 
+// 時段是否已填滿被夾住的空檔（前後相鄰格子都不可預約）→ 豁免最低時數限制
+function segFillsGap(seg) {
+  const sIdx = timeToSlot(seg.start);
+  const eIdx = timeToSlot(seg.end);
+  const beforeUnavail = sIdx <= 0 || blockedSlots.has(sIdx - 1);
+  const afterUnavail  = eIdx >= SLOT_COUNT || blockedSlots.has(eIdx);
+  return beforeUnavail && afterUnavail;
+}
+
 function showSelectionBar() {
   if (selectedSlots.size === 0) return;
   const bar = document.getElementById('tsbBar');
@@ -4237,7 +4246,7 @@ function showSelectionBar() {
   if (state.segments) {
     for (const s of state.segments) {
       const segDurH = (toMin(s.end) - toMin(s.start)) / 60;
-      if (segDurH < minH) { shortSeg = s; break; }
+      if (segDurH < minH && !segFillsGap(s)) { shortSeg = s; break; }
     }
   }
   if (shortSeg) {
@@ -4455,7 +4464,7 @@ async function submitBooking() {
     for (const seg of segs) {
       const segDurMin = toMin(seg.end) - toMin(seg.start);
       const segDurH   = segDurMin / 60;
-      if (segDurH < minH) {
+      if (segDurH < minH && !segFillsGap(seg)) {
         const shortStr = segDurMin >= 60
           ? Math.floor(segDurMin/60) + ' 小時' + (segDurMin%60 ? ' ' + segDurMin%60 + ' 分鐘' : '')
           : segDurMin + ' 分鐘';
@@ -4914,12 +4923,15 @@ function scrollToFooter(e) {
 
 function _updateHomepageAuthState() {
   const banner = document.getElementById('hp-login-banner-wrap');
+  const heroLoginBtn = document.getElementById('hero-login-btn');
   if (_currentMember) {
     if (banner) banner.style.display = 'none';
+    if (heroLoginBtn) heroLoginBtn.style.display = 'none';
     const ptsEl = document.getElementById('hvc-stat-pts');
     if (ptsEl) ptsEl.textContent = (_currentMember.points !== undefined ? _currentMember.points : '—');
   } else {
     if (banner) banner.style.display = '';
+    if (heroLoginBtn) heroLoginBtn.style.display = '';
     const ptsEl = document.getElementById('hvc-stat-pts');
     if (ptsEl) ptsEl.textContent = '—';
   }
@@ -4964,6 +4976,8 @@ function updateMemberUI() {
 
 // ── Modal open/close ──
 function openAuthModal(tab) {
+  // 已登入就不再顯示登入視窗，直接開會員中心
+  if (_currentMember) { openMemberCenter(); return; }
   switchAuthTab(tab || 'login');
   document.getElementById('authModal').classList.add('active');
 }
@@ -6121,7 +6135,7 @@ async function applyBookingCoupon() {
   const priceText = document.getElementById('sum-price')?.textContent?.replace(/[^0-9]/g, '') || '0';
   const amount = parseInt(_bookingOriginalPrice || priceText || 0, 10);
   try {
-    const res = await fetch(`${API}/api/coupon/validate?code=${encodeURIComponent(code)}&amount=${amount}`, { credentials: 'include' });
+    const res = await fetch(`${API}/api/coupon/validate?code=${encodeURIComponent(code)}&amount=${amount}&room_id=${state.roomId || ''}&start_time=${encodeURIComponent(state.startTime || '')}`, { credentials: 'include' });
     const data = await res.json();
     if (!res.ok || !data.valid) {
       msgEl.textContent = data.error || '優惠碼無效';
