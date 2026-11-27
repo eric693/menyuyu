@@ -1080,14 +1080,23 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
                   <span style="font-size:14px;font-weight:500;">顯示前台聊天助理視窗</span>
                 </div>
                 <p style="font-size:12px;color:var(--ink-60);margin-top:10px;">關閉後，前台右下角的聊天按鈕將隱藏。</p>
-                <div style="display:flex;align-items:center;gap:10px;cursor:pointer;margin-top:22px;" onclick="toggleSwitch('c-member_area_public')">
-                  <div id="sw-c-member_area_public" style="width:44px;height:24px;border-radius:12px;background:#ccc;position:relative;transition:.3s;flex-shrink:0;">
-                    <div style="position:absolute;width:18px;height:18px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.3s;" id="knob-c-member_area_public"></div>
-                  </div>
-                  <input type="checkbox" id="c-member_area_public" style="display:none;">
-                  <span style="font-size:14px;font-weight:500;">對所有會員開放「會員專區」</span>
+              </div>
+            </div>
+            <!-- 會員專區各區塊顯示設定 -->
+            <div class="content-section" style="grid-column:1/-1;">
+              <div class="cs-head">會員專區顯示設定</div>
+              <div class="cs-body">
+                <p style="font-size:12px;color:var(--ink-60);margin-bottom:14px;line-height:1.7;">
+                  逐一設定前台各區塊誰看得到：<strong>所有人</strong>＝所有訪客與會員皆可見；<strong>僅指定會員</strong>＝只有在「會員管理」中被開放「會員專區」的會員可見；<strong>隱藏</strong>＝任何人都看不到。<br>
+                  會員卡、優惠券、點數、兌換、消費紀錄、載具全部不是「所有人」時，一般會員的「會員中心」會自動變成精簡的「我的帳戶」（只保留我的預約、帳號設定）。
+                </p>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+                  <button type="button" class="btn btn-outline btn-sm" onclick="setAllMemberModules('all')">全部：所有人</button>
+                  <button type="button" class="btn btn-outline btn-sm" onclick="setAllMemberModules('vip')">全部：僅指定會員</button>
+                  <button type="button" class="btn btn-outline btn-sm" onclick="setAllMemberModules('off')">全部：隱藏</button>
                 </div>
-                <p style="font-size:12px;color:var(--ink-60);margin-top:10px;line-height:1.7;">會員專區包含：會員卡 / 條碼、優惠券、點數、點數兌換、消費紀錄。<br>關閉時（預設），前台只保留空間預約與「我的預約」；如需讓特定會員看到會員卡，請至「會員管理」逐一開啟「會員專區」。</p>
+                <div id="member-modules-table" style="border:1px solid var(--border);border-radius:10px;overflow:hidden;"></div>
+                <p style="font-size:12px;color:var(--ink-60);margin-top:10px;">設定後請按下方「儲存」。</p>
               </div>
             </div>
             <!-- 聊天助理快捷回覆按鈕 -->
@@ -3471,6 +3480,46 @@ function getQuickReplies() {
   return result;
 }
 
+// ── 會員專區各區塊顯示設定 ──
+const MEMBER_MODULE_DEFS = [
+  { key: 'card',           name: '會員卡 / 條碼',     desc: '會員中心卡面、等級、條碼累點、導覽列條碼按鈕' },
+  { key: 'coupons',        name: '優惠券',           desc: '導覽列、會員中心、頁尾的優惠券入口' },
+  { key: 'points',         name: '點數',             desc: '點數專區與點數餘額' },
+  { key: 'redemption',     name: '點數兌換',         desc: '點數兌換商品與兌換紀錄' },
+  { key: 'consumption',    name: '消費紀錄',         desc: '會員中心與頁尾的消費紀錄' },
+  { key: 'carrier',        name: '手機條碼載具',     desc: '設定與顯示電子發票載具' },
+  { key: 'booking_coupon', name: '預約時使用優惠碼', desc: '預約摘要下方的優惠碼輸入框（隱藏時後端也不套用）' },
+  { key: 'home_features',  name: '首頁會員功能介紹', desc: '首頁「會員專屬功能」區塊；隱藏時改顯示「如何預約」流程' },
+  { key: 'terms',          name: '會員權益與服務條款', desc: '頁尾連結與會員中心「會員權益說明」' },
+  { key: 'support',        name: '客服專區',         desc: '頁尾「客服支援」欄與帳戶面板「客服專區」' },
+];
+const MEMBER_MODULE_MODES = [['all', '所有人'], ['vip', '僅指定會員'], ['off', '隱藏']];
+
+function renderMemberModules(modes) {
+  const wrap = document.getElementById('member-modules-table');
+  if (!wrap) return;
+  wrap.innerHTML = MEMBER_MODULE_DEFS.map((d, i) => `
+    <div style="display:flex;align-items:center;gap:16px;padding:12px 16px;${i ? 'border-top:1px solid var(--border);' : ''}">
+      <div style="flex:1;min-width:0;">
+        <div style="font-size:14px;font-weight:600;">${d.name}</div>
+        <div style="font-size:12px;color:var(--ink-60);margin-top:2px;">${d.desc}</div>
+      </div>
+      <select class="filter-select" data-module="${d.key}" style="font-size:13px;padding:6px 10px;min-width:130px;">
+        ${MEMBER_MODULE_MODES.map(([v, l]) => `<option value="${v}" ${(modes[d.key] || (d.key === 'support' ? 'all' : 'vip')) === v ? 'selected' : ''}>${l}</option>`).join('')}
+      </select>
+    </div>`).join('');
+}
+
+function getMemberModules() {
+  const out = {};
+  document.querySelectorAll('#member-modules-table select[data-module]').forEach(sel => { out[sel.dataset.module] = sel.value; });
+  return out;
+}
+
+function setAllMemberModules(mode) {
+  document.querySelectorAll('#member-modules-table select[data-module]').forEach(sel => { sel.value = mode; });
+}
+
 // ── CONTENT ──
 let _contentLoaded = false;
 async function loadContent() {
@@ -3481,7 +3530,9 @@ async function loadContent() {
     keys.forEach(k => { const el = document.getElementById(`c-${k}`); if (el && data[k] !== undefined) el.value = data[k]; });
     // 載入 toggle 開關
     setSwitchState('c-show_chat_widget', data.show_chat_widget !== '0');
-    setSwitchState('c-member_area_public', data.member_area_public === '1');
+    let _mm = {};
+    try { _mm = JSON.parse(data.member_modules || '{}'); } catch {}
+    renderMemberModules(_mm);
     setSwitchState('c-reg_show_email', data.reg_show_email !== '0');
     setSwitchState('c-reg_show_phone', data.reg_show_phone !== '0');
     // 載入快捷回覆按鈕
@@ -3510,8 +3561,8 @@ async function saveContent() {
   if (cbPhone) payload['reg_show_phone'] = cbPhone.checked ? '1' : '0';
   const cbChat = document.getElementById('c-show_chat_widget');
   if (cbChat) payload['show_chat_widget'] = cbChat.checked ? '1' : '0';
-  const cbMa = document.getElementById('c-member_area_public');
-  if (cbMa) payload['member_area_public'] = cbMa.checked ? '1' : '0';
+  payload['member_modules'] = JSON.stringify(getMemberModules());
+  payload['member_area_public'] = '0';   // 已由 member_modules 取代
   // 儲存快捷回覆按鈕
   payload['chat_quick_replies'] = JSON.stringify(getQuickReplies());
   try {
@@ -5492,7 +5543,7 @@ async function loadMembers() {
           <div style="display:flex;gap:6px;flex-wrap:wrap;">
             <button class="btn btn-outline btn-sm" onclick="openMemberBookings(${m.id},'${(m.name||'').replace(/'/g,"\\'")}')" style="white-space:nowrap;">預約記錄</button>
             <button class="btn btn-outline btn-sm" onclick="openEditMemberModal(${m.id},'${(m.name||'').replace(/'/g,"\\'")}','${m.email||''}','${m.phone||''}')" style="border-color:var(--teal);color:var(--teal);white-space:nowrap;">編輯</button>
-            <button class="btn btn-outline btn-sm" onclick="toggleMemberArea(${m.id}, ${m.show_member_area ? 'false' : 'true'})" style="white-space:nowrap;${m.show_member_area ? 'border-color:var(--teal);color:var(--teal);' : ''}" title="開啟後，此會員可在前台看到會員卡、優惠券、點數等會員專區">${m.show_member_area ? '關閉會員專區' : '開放會員專區'}</button>
+            <button class="btn btn-outline btn-sm" onclick="toggleMemberArea(${m.id}, ${m.show_member_area ? 'false' : 'true'})" style="white-space:nowrap;${m.show_member_area ? 'border-color:var(--teal);color:var(--teal);' : ''}" title="開啟後，此會員可看到設定為「僅指定會員」的會員專區區塊">${m.show_member_area ? '關閉會員專區' : '開放會員專區'}</button>
             <button class="btn btn-sm" onclick="openVipCardModal(${m.id},'${(m.name||'').replace(/'/g,"\\'")}',${m.vip_discount||0},'${(m.vip_card_note||'').replace(/'/g,"\\'")}')" style="background:linear-gradient(135deg,#b8860b,#ffd700);color:#fff;border:none;white-space:nowrap;font-weight:600;">🃏 鼎極卡</button>
             ${m.is_blocked
               ? `<button class="btn btn-outline btn-sm" onclick="unblockMember(${m.id})" style="white-space:nowrap;">解除停用</button>`

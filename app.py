@@ -1682,22 +1682,58 @@ class Member(db.Model):
             'vip_discount': self.vip_discount or 0,
             'vip_card_note': self.vip_card_note or '',
             'show_member_area': bool(self.show_member_area),
-            'member_area_enabled': member_area_enabled_for(self),
+            **_member_module_fields(self),
         }
 
 
-def member_area_public():
-    """全站是否對所有會員開放會員專區（後台 site_content: member_area_public = '1'）。"""
+# ── 會員專區各區塊顯示設定（後台 site_content: member_modules，JSON）──
+# 每個區塊的模式：'all' = 所有人可見；'vip' = 僅開放「會員專區」的指定會員；'off' = 全部隱藏
+MEMBER_MODULES = ['card', 'coupons', 'points', 'redemption', 'consumption', 'carrier',
+                  'home_features', 'booking_coupon', 'terms', 'support']
+_MODULE_MODES = ('all', 'vip', 'off')
+_MODULE_DEFAULT_ALL = {'support'}   # 非會員專屬功能，預設所有人可見
+
+
+def member_module_modes():
+    """回傳 {區塊: 模式}。未設定時預設 'vip'；舊設定 member_area_public='1' 視為全部 'all'。"""
+    import json as _json
     try:
-        return (SiteContent.get('member_area_public') or '0') == '1'
+        legacy_all = (SiteContent.get('member_area_public') or '0') == '1'
+        raw = _json.loads(SiteContent.get('member_modules') or '{}')
+        if not isinstance(raw, dict):
+            raw = {}
     except Exception:
-        return False
+        legacy_all, raw = False, {}
+    def _default(k):
+        if legacy_all or k in _MODULE_DEFAULT_ALL:
+            return 'all'
+        return 'vip'
+    return {k: (raw.get(k) if raw.get(k) in _MODULE_MODES else _default(k)) for k in MEMBER_MODULES}
+
+
+def member_modules_for(m, modes=None):
+    """回傳 {區塊: 是否可見}，依會員是否被個別開放而定。"""
+    modes = modes or member_module_modes()
+    vip = bool(m is not None and getattr(m, 'show_member_area', False))
+    return {k: (v == 'all' or (v == 'vip' and vip)) for k, v in modes.items()}
+
+
+def member_module_enabled(m, key):
+    return member_modules_for(m).get(key, False)
 
 
 def member_area_enabled_for(m):
-    if m is None:
-        return member_area_public()
-    return member_area_public() or bool(getattr(m, 'show_member_area', False))
+    """會員中心是否以完整模式呈現（任一會員專屬區塊可見）。"""
+    mods = member_modules_for(m)
+    return any(mods[k] for k in ('card', 'coupons', 'points', 'redemption', 'consumption', 'carrier'))
+
+
+def _member_module_fields(m):
+    mods = member_modules_for(m)
+    return {
+        'modules': mods,
+        'member_area_enabled': any(mods[k] for k in ('card', 'coupons', 'points', 'redemption', 'consumption', 'carrier')),
+    }
 
 
 class Coupon(db.Model):
@@ -2256,6 +2292,7 @@ def get_site_content():
     # 會員專區預設對一般消費者隱藏（後台可全站開放，或針對個別會員開放）
     if not data.get('member_area_public'):
         data['member_area_public'] = '0'
+    data['member_modules'] = __import__('json').dumps(member_module_modes())
     # chat_quick_replies：若未設定則回傳預設值
     data['chat_quick_replies'] = SiteContent.get('chat_quick_replies') or \
         '[{"label":"查看空間","text":"有哪些空間可以預約？"},{"label":"LINE 預約","text":"如何用LINE預約？"},{"label":"網頁預約","text":"如何用網頁預約？"},{"label":"費用說明","text":"費用怎麼計算？"}]'
@@ -2459,6 +2496,9 @@ def create_booking():
             coupon_code = f'VIP鼎極卡{_vip_pct}折'
         # ── 優惠碼套用 ──
         _coupon_code = (data.get('coupon_code') or '').strip().upper()
+        if _coupon_code and not member_module_enabled(
+                Member.query.get(session.get('member_id')) if session.get('member_id') else None, 'booking_coupon'):
+            _coupon_code = ''   # 後台未開放預約優惠碼：忽略
         if _coupon_code:
             _c = Coupon.query.filter_by(code=_coupon_code, is_active=True).first()
             if not _c:
@@ -4633,6 +4673,7 @@ def admin_get_site_content():
             data['form_fields'] = _DEFAULT_FF
     except Exception:
         data['form_fields'] = _DEFAULT_FF
+    data['member_modules'] = __import__('json').dumps(member_module_modes())
     return jsonify(data)
 
 @app.route('/admin/api/site-content', methods=['POST'])
@@ -6051,7 +6092,7 @@ def _get_current_member():
 def member_get_coupons():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
-    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
+    if not member_module_enabled(m, 'coupons'): return jsonify({'error': '此功能尚未開放'}), 403
     mcs = MemberCoupon.query.filter_by(member_id=m.id).order_by(MemberCoupon.created_at.desc()).all()
     result = []
     for mc in mcs:
@@ -6142,7 +6183,7 @@ def coupon_validate():
 def member_claim_coupon():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
-    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
+    if not member_module_enabled(m, 'coupons'): return jsonify({'error': '此功能尚未開放'}), 403
     code = (request.get_json() or {}).get('code', '').strip().upper()
     c = Coupon.query.filter_by(code=code, is_active=True).first()
     if not c: return jsonify({'error': '優惠碼不存在或已停用'}), 404
@@ -6160,7 +6201,7 @@ def member_claim_coupon():
 def member_get_points():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
-    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
+    if not member_module_enabled(m, 'points'): return jsonify({'error': '此功能尚未開放'}), 403
     txs = PointTransaction.query.filter_by(member_id=m.id).order_by(PointTransaction.created_at.desc()).limit(100).all()
     return jsonify({
         'balance': m.points or 0,
@@ -6175,7 +6216,7 @@ def member_get_points():
 def member_get_consumption():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
-    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
+    if not member_module_enabled(m, 'consumption'): return jsonify({'error': '此功能尚未開放'}), 403
     cond = []
     if m.phone: cond.append(Booking.customer_phone == m.phone)
     if m.email: cond.append(Booking.customer_email == m.email)
@@ -6507,6 +6548,8 @@ def member_carrier():
     m = _get_current_member()
     if not m:
         return jsonify({'error': '請先登入'}), 401
+    if not member_module_enabled(m, 'carrier'):
+        return jsonify({'error': '此功能尚未開放'}), 403
     if request.method == 'GET':
         return jsonify({'carrier_code': m.carrier_code or ''})
     d = request.get_json() or {}
@@ -6672,6 +6715,8 @@ def redeem_item():
     mid = session.get('member_id')
     if not mid:
         return jsonify({'error': '請先登入'}), 401
+    if not member_module_enabled(Member.query.get(mid), 'redemption'):
+        return jsonify({'error': '此功能尚未開放'}), 403
     d = request.get_json() or {}
     item_id = d.get('item_id')
     if not item_id:
@@ -6709,6 +6754,8 @@ def get_redemption_history():
     mid = session.get('member_id')
     if not mid:
         return jsonify({'error': '請先登入'}), 401
+    if not member_module_enabled(Member.query.get(mid), 'redemption'):
+        return jsonify({'error': '此功能尚未開放'}), 403
     records = (RedemptionRecord.query
                .filter_by(member_id=mid)
                .order_by(RedemptionRecord.created_at.desc())
