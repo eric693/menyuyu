@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0F0F0F">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="線上預約">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<title>會議室預約系統 — 功能介紹</title>
+<meta name="description" content="會議室預約系統功能介紹：六種會議室類型、即時時段衝突偵測、照片上傳、前台文字自訂、預約查詢與管理後台。">
+<meta name="theme-color" content="#4A5A8C">
+<meta property="og:title" content="會議室預約系統 — 功能介紹">
+<meta property="og:description" content="會議室預約系統功能介紹：六種會議室類型、即時時段衝突偵測、照片上傳、前台文字自訂、預約查詢與管理後台。">
+<meta property="og:type" content="website">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Crect width=%22100%22 height=%22100%22 fill=%22%234A5A8C%22/%3E%3C/svg%3E">
+<style>
+:root{
+  --paper:#EDEFEB; --surface:#F9FAF8; --raise:#FFFFFF;
+  --ink:#151B18; --ink2:#4B5A53; --ink3:#7B887F;
+  --rule:#D2D8D1; --rule2:#E2E7E1;
+  --accent:#4A5A8C; --accent-ink:#4A5A8C; --accent-wash:#4A5A8C14;
+  --sans:"Noto Sans TC","PingFang TC","Microsoft JhengHei","Hiragino Sans",system-ui,-apple-system,sans-serif;
+  --serif:"Noto Serif TC","Songti TC","Source Han Serif TC",Georgia,serif;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Noto Sans TC",monospace;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --paper:#111512; --surface:#181D19; --raise:#1E2420;
+  --ink:#E9EDE8; --ink2:#A4B0A8; --ink3:#77847B;
+  --rule:#2A322C; --rule2:#222A25;
+  --accent:#8B9AD4; --accent-ink:#9CAADE; --accent-wash:#8B9AD41F;
+}}
+:root[data-theme="dark"]{
+  --paper:#111512; --surface:#181D19; --raise:#1E2420;
+  --ink:#E9EDE8; --ink2:#A4B0A8; --ink3:#77847B;
+  --rule:#2A322C; --rule2:#222A25;
+  --accent:#8B9AD4; --accent-ink:#9CAADE; --accent-wash:#8B9AD41F;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);
+  font-size:15.5px;line-height:1.75;-webkit-font-smoothing:antialiased}
+img{max-width:100%}
+a{color:var(--accent-ink)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
+
+.masthead{border-bottom:1px solid var(--rule);background:var(--surface)}
+.masthead-in{max-width:1160px;margin:0 auto;padding:20px 28px;
+  display:flex;flex-wrap:wrap;align-items:center;gap:10px 18px}
+.field{font-family:var(--mono);font-size:11px;letter-spacing:.16em;color:var(--ink3)}
+.stamp{margin-left:auto;font-family:var(--mono);font-size:11px;letter-spacing:.12em;
+  color:var(--accent-ink);border:1px solid var(--accent);padding:3px 9px;white-space:nowrap}
+
+.shell{max-width:1160px;margin:0 auto;padding:0 28px 90px;
+  display:grid;grid-template-columns:minmax(0,1fr) 214px;gap:52px;align-items:start}
+main{padding:38px 0 0;min-width:0}
+
+.hero h1{font-family:var(--serif);font-weight:700;font-size:clamp(30px,5vw,44px);
+  line-height:1.22;margin:0 0 6px;letter-spacing:.01em;text-wrap:balance}
+.hero .sub{margin:0;font-size:17px;color:var(--ink2)}
+.hero .line{margin:20px 0 0;font-size:16.5px;line-height:1.8;max-width:58ch;
+  border-left:3px solid var(--accent);padding-left:16px}
+.facts{margin:28px 0 0;padding:16px 0;border-top:1px solid var(--rule);
+  border-bottom:1px solid var(--rule);display:flex;flex-wrap:wrap;gap:16px 34px;align-items:center}
+.fact dt{font-family:var(--mono);font-size:10.5px;letter-spacing:.14em;color:var(--ink3);margin:0 0 3px}
+.fact dd{margin:0;font-size:14px}
+.entries{display:flex;flex-wrap:wrap;gap:10px;margin-left:auto}
+.entry{font-family:var(--mono);font-size:12.5px;text-decoration:none;white-space:nowrap;
+  border:1px solid var(--rule);color:var(--ink);padding:7px 14px;display:inline-flex;gap:8px;
+  align-items:center;transition:border-color .15s,color .15s,background .15s}
+.entry span{color:var(--ink3);font-size:11px}
+.entry:hover{border-color:var(--accent);color:var(--accent-ink);background:var(--accent-wash)}
+.entry:hover span{color:var(--accent-ink)}
+.entry:first-child{border-color:var(--accent);color:var(--accent-ink)}
+
+.toc{position:sticky;top:0;max-height:100vh;overflow-y:auto;padding:44px 0 40px;
+  font-size:13px;line-height:1.6}
+.toc-label{font-family:var(--mono);font-size:10.5px;letter-spacing:.18em;color:var(--ink3);
+  padding-bottom:8px;border-bottom:1px solid var(--rule);margin-bottom:8px}
+.toc a{display:block;padding:6px 10px;border-left:2px solid transparent;text-decoration:none;
+  color:var(--ink2);transition:color .15s,border-color .15s,background .15s}
+.toc a:hover{background:var(--accent-wash);color:var(--ink)}
+.toc a.on{border-left-color:var(--accent);color:var(--accent-ink);font-weight:500;background:var(--accent-wash)}
+
+.doc{max-width:66ch;padding-top:4px}
+.doc h2{font-family:var(--serif);font-weight:700;font-size:23px;line-height:1.45;
+  margin:54px 0 14px;padding-top:22px;border-top:1px solid var(--rule);
+  scroll-margin-top:20px;text-wrap:balance}
+.doc h2::before{content:"";display:block;width:26px;height:2px;background:var(--accent);margin-bottom:14px}
+.doc h3{font-weight:700;font-size:16.5px;margin:32px 0 8px;text-wrap:balance}
+.doc h4{font-weight:700;font-size:15px;margin:24px 0 6px;color:var(--ink2)}
+.doc p{margin:0 0 14px}
+.doc ul,.doc ol{margin:0 0 16px;padding-left:1.35em}
+.doc li{margin:0 0 6px}
+.doc li::marker{color:var(--ink3)}
+.doc hr{border:0;border-top:1px solid var(--rule2);margin:36px 0}
+.doc blockquote{margin:20px 0;padding:2px 0 2px 18px;border-left:3px solid var(--accent);
+  color:var(--ink2);font-size:14.5px}
+.doc blockquote p:last-child{margin-bottom:0}
+.doc code{font-family:var(--mono);font-size:.88em;background:var(--raise);
+  border:1px solid var(--rule2);padding:1px 5px;border-radius:2px}
+.doc pre{background:var(--raise);border:1px solid var(--rule);padding:16px 18px;
+  overflow-x:auto;margin:20px 0;font-size:12.5px;line-height:1.7}
+.doc pre code{background:none;border:0;padding:0;font-size:12.5px}
+.tw{overflow-x:auto;margin:20px 0;border:1px solid var(--rule)}
+.doc table{border-collapse:collapse;width:100%;font-size:14px;
+  font-variant-numeric:tabular-nums;background:var(--surface)}
+.doc th,.doc td{text-align:left;padding:9px 14px;border-bottom:1px solid var(--rule2);vertical-align:top}
+.doc thead th{font-family:var(--mono);font-weight:500;font-size:12px;letter-spacing:.06em;
+  color:var(--ink2);background:var(--raise);border-bottom:1px solid var(--rule)}
+.doc tbody tr:last-child td{border-bottom:0}
+
+footer{max-width:66ch;margin-top:64px;padding-top:18px;border-top:1px solid var(--rule);
+  font-family:var(--mono);font-size:12px;color:var(--ink3);line-height:1.9}
+
+@media (max-width:900px){
+  .shell{grid-template-columns:1fr;gap:0;padding:0 20px 64px}
+  .toc{display:none}
+  main{padding-top:28px}
+  .entries{margin-left:0}
+  .masthead-in{padding:16px 20px}
+}
+
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="masthead-in">
+    <span class="field">空間與預約</span>
+    <span class="field">會議室預約系統</span>
+    <span class="stamp">功能介紹　2026.09</span>
+  </div>
+</header>
+
+<div class="shell">
+  <main>
+    <div class="hero">
+      <h1>會議室預約系統</h1>
+      <p class="sub">企業會議室線上預約與後台管理</p>
+      <p class="line">線上選時段、即時擋衝突、後台改照片與文案不用找工程師。</p>
+      <dl class="facts">
+<div class="fact"><dt>使用對象</dt><dd>企業內部・共享空間・辦公大樓</dd></div><div class="fact"><dt>入口</dt><dd>前台預約／管理後台</dd></div>
+        <div class="entries"><a class="entry" href="https://seat-booking.crownai.ink" target="_blank" rel="noopener">前台預約<span>↗</span></a><a class="entry" href="https://seat-booking.crownai.ink/admin" target="_blank" rel="noopener">管理後台<span>↗</span></a></div>
+      </dl>
+    </div>
+    <article class="doc" id="doc">
+<h2>公開連結</h2>
+<div class="tw"><table><thead><tr><th>頁面</th><th>網址</th></tr></thead><tbody>
+<tr><td>前台預約</td><td><a href="https://seat-booking.crownai.ink" target="_blank" rel="noopener">https://seat-booking.crownai.ink</a></td></tr>
+<tr><td>管理員登入</td><td><a href="https://seat-booking.crownai.ink/admin" target="_blank" rel="noopener">https://seat-booking.crownai.ink/admin</a></td></tr>
+<tr><td>管理後台</td><td><a href="https://seat-booking.crownai.ink/dashboard" target="_blank" rel="noopener">https://seat-booking.crownai.ink/dashboard</a></td></tr>
+</tbody></table></div>
+<hr>
+<h2>這是什麼？</h2>
+<p>一套<strong>會議室線上預約管理系統</strong>。前台讓同事或訪客自己選時段送出預約，後台讓管理員維護會議室、照片與所有前台文案——換一張照片、改一段注意事項，都不必動到程式碼。</p>
+<p>核心流程：</p>
+<pre><code>前台選會議室 → 選日期時段（已預約時段自動標示、擋下重複）
+  → 填聯絡資料送出 → 取得預約編號
+  → 之後以「預約編號＋手機號碼」自助查詢狀態
+  → 後台標記已完成／已取消</code></pre>
+<hr>
+<h2>前台功能</h2>
+<ul><li><strong>六種會議室類型</strong>：腦力激盪、洽談室、簡報廳、視訊會議、行政套房、培訓教室，各有容量、樓層、費率與設施說明。</li><li><strong>即時時段衝突偵測</strong>：已被預約的時段自動標示，從介面上就防止重複預約。</li><li><strong>預約查詢</strong>：使用者憑<strong>預約編號 ＋ 手機號碼</strong>查詢自己的預約狀態，不必寫信問管理員。</li><li>會議室照片、說明、聯絡資訊與注意事項<strong>全部來自後台設定</strong>，改完立即生效。</li></ul>
+<hr>
+<h2>管理後台</h2>
+<h3>儀表板</h3>
+<p>統計卡片：有效預約數、今日預約、可用會議室、累計營收、取消數、完成數，下方接最新預約列表。</p>
+<h3>預約管理</h3>
+<ul><li>依<strong>日期、狀態、會議室</strong>篩選。</li><li>將預約標記為<strong>已完成</strong>或<strong>已取消</strong>。</li></ul>
+<h3>會議室管理</h3>
+<ul><li>新增／編輯會議室：名稱、類型、容量、費率、樓層、說明、設施。</li><li>上傳會議室<strong>封面照片</strong>。</li><li><strong>啟用／停用</strong>會議室，停用後前台立即看不到。</li></ul>
+<h3>照片管理</h3>
+<ul><li>集中管理所有會議室照片，支援<strong>拖曳上傳</strong>。</li><li>格式：JPG、PNG、GIF、WEBP，單檔最大 16MB。</li><li>上傳後<strong>即時同步至前台</strong>。</li></ul>
+<h3>文字內容編輯</h3>
+<p>前台所有說明文字、聯絡資訊與注意事項皆可在後台編輯，<strong>儲存後立即生效</strong>——行銷文案或使用規則要改，不需要重新部署。</p>
+<hr>
+<h2>預設會議室（初始化時自動建立）</h2>
+<div class="tw"><table><thead><tr><th>會議室</th><th>類型</th><th>容量</th><th>時薪（NT$）</th><th>樓層</th></tr></thead><tbody>
+<tr><td>創意腦力激盪室</td><td>腦力激盪</td><td>8 人</td><td>600</td><td>3F</td></tr>
+<tr><td>精緻洽談室 A</td><td>洽談室</td><td>4 人</td><td>400</td><td>2F</td></tr>
+<tr><td>大型簡報廳</td><td>簡報廳</td><td>50 人</td><td>2,000</td><td>1F</td></tr>
+<tr><td>視訊會議中心</td><td>視訊會議</td><td>12 人</td><td>1,000</td><td>4F</td></tr>
+<tr><td>主管行政套房</td><td>行政套房</td><td>6 人</td><td>1,500</td><td>12F</td></tr>
+<tr><td>多功能培訓教室</td><td>培訓教室</td><td>30 人</td><td>1,200</td><td>5F</td></tr>
+</tbody></table></div>
+<p>以上為示範資料，實際名稱、費率與數量都可在後台調整。</p>
+<hr>
+<h2>技術架構</h2>
+<ul><li>後端：Python + Flask（<code>app.py</code>），正式環境以 gunicorn 執行</li><li>資料庫：SQLite（<code>meeting_rooms.db</code>，首次啟動自動建立）；另提供 PostgreSQL 部署說明</li><li>前端：<code>static/</code> 下的原生 HTML / CSS / JS（前台、管理員登入、後台儀表板）</li><li>上傳檔案：<code>static/uploads/</code></li><li>部署：systemd service ＋ nginx（TLS）</li></ul>
+<hr>
+<h2>重點整理</h2>
+<div class="tw"><table><thead><tr><th>對象</th><th>最有感的好處</th></tr></thead><tbody><tr><td>使用者</td><td>自己看時段、自己送出、自己查狀態，不用來回信</td></tr><tr><td>管理員</td><td>照片與文案後台就能改，會議室啟停即時生效</td></tr><tr><td>行政主管</td><td>使用率、營收與取消數一張儀表板看完</td></tr></tbody></table></div>
+    </article>
+    <footer>會議室預約系統　功能介紹　·　https://seat-booking.crownai.ink<br>本頁依系統實際功能撰寫。預設六間示範會議室與費率可於後台自行調整。</footer>
+  </main>
+  <nav class="toc" id="toc" aria-label="章節目錄"></nav>
+</div>
+
+<script>
+(function () {
+  var doc = document.getElementById('doc'), toc = document.getElementById('toc');
+  if (!doc || !toc) return;
+  var hs = [].slice.call(doc.querySelectorAll('h2'));
+  if (!hs.length) { toc.style.display = 'none'; return; }
+  var lab = document.createElement('div');
+  lab.className = 'toc-label'; lab.textContent = '章節'; toc.appendChild(lab);
+  var links = hs.map(function (h, n) {
+    h.id = 'sec-' + n;
+    var a = document.createElement('a');
+    a.href = '#sec-' + n; a.textContent = h.textContent; toc.appendChild(a);
+    return a;
+  });
+  if (!('IntersectionObserver' in window)) return;
+  var io = new IntersectionObserver(function (es) {
+    es.forEach(function (e) {
+      if (!e.isIntersecting) return;
+      var i = hs.indexOf(e.target);
+      links.forEach(function (a, n) { a.classList.toggle('on', n === i); });
+    });
+  }, { rootMargin: '0px 0px -75% 0px' });
+  hs.forEach(function (h) { io.observe(h); });
+})();
+</script>
+<script>
+if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+</script>
+</body>
+</html>

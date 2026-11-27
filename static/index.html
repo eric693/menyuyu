@@ -2,7 +2,15 @@
 <html lang="zh-TW">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0F0F0F">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="線上預約">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
 <title>會議室預約系統</title>
 <link href="https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=DM+Sans:wght@300;400;500;600&display=swap" rel="stylesheet">
 <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
@@ -2059,6 +2067,53 @@ footer {
   .member-avatar { width: 30px; height: 30px; font-size: 13px; }
 }
 
+/* ══ 會員專區顯示控制 ══
+   body.ma-on  → 會員專區開放（後台全站開放，或此會員被個別開放）
+   未加 ma-on → 精簡模式：只保留預約功能 */
+body:not(.ma-on) .ma-only { display: none !important; }
+body.ma-on .ma-off-only { display: none !important; }
+body.logged-in .guest-only { display: none !important; }
+
+/* 精簡模式：英雄區右側「預約流程」卡 */
+.hvc-steps { display: flex; flex-direction: column; position: relative; }
+.hvc-step { display: flex; gap: 14px; align-items: flex-start; padding: 12px 0; position: relative; }
+.hvc-step:not(:last-child)::after {
+  content: ''; position: absolute; left: 16px; top: 46px; bottom: -6px;
+  width: 1px; background: rgba(255,255,255,0.14);
+}
+.hvc-step-num {
+  width: 33px; height: 33px; border-radius: 50%; flex-shrink: 0;
+  border: 1px solid rgba(255,255,255,0.25); color: #fff;
+  display: flex; align-items: center; justify-content: center;
+  font-family: 'DM Serif Display', serif; font-size: 15px;
+}
+.hvc-step:first-child .hvc-step-num { background: var(--gold); border-color: var(--gold); }
+.hvc-step-name { font-size: 14px; font-weight: 600; color: rgba(255,255,255,0.9); margin-top: 2px; }
+.hvc-step-sub { font-size: 12px; color: rgba(255,255,255,0.42); margin-top: 3px; line-height: 1.5; }
+.hvc-cta {
+  margin-top: 10px; width: 100%; padding: 13px; border-radius: 10px; border: none; cursor: pointer;
+  background: #fff; color: var(--ink); font-size: 14px; font-weight: 700; letter-spacing: .04em;
+  transition: transform .15s, box-shadow .15s;
+}
+.hvc-cta:hover { transform: translateY(-1px); box-shadow: 0 6px 18px rgba(0,0,0,0.25); }
+
+/* 精簡模式：登入提示改為精簡卡片，預約區緊接在後 */
+body:not(.ma-on) #hp-login-banner-wrap .hp-section { padding-top: 40px; padding-bottom: 8px; }
+body:not(.ma-on) .hp-login-banner { min-height: 0; padding: 36px 40px; }
+body:not(.ma-on) .booking-section-head { border-top: none; background: transparent; }
+body:not(.ma-on) .booking-section-head-inner { align-items: center; }
+
+/* 精簡模式：帳戶面板 */
+body:not(.ma-on) .mc-hi-row { padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 6px; }
+
+/* 精簡模式：頁尾欄位減為兩欄 */
+body:not(.ma-on) .footer-cols { grid-template-columns: repeat(2, minmax(0, 220px)); }
+@media(max-width:700px){
+  body:not(.ma-on) .footer-cols { grid-template-columns: 1fr; }
+  body:not(.ma-on) #hp-login-banner-wrap .hp-section { padding: 16px 16px 0; }
+  body:not(.ma-on) .hp-login-banner { padding: 26px 22px; }
+}
+
 /* ── 會員權益與服務條款 Modal ── */
 .terms-overlay {
   display: none; position: fixed; inset: 0; z-index: 600;
@@ -2183,9 +2238,10 @@ footer {
     <span id="hdr-title" style="display:none;">漫悠悠-線上預約</span>
     <span id="header-logo-wrap" style="display:none;">MR</span>
 <a class="snav-item active" onclick="scrollToBooking(event)">空間預約</a>
-    <a class="snav-item" onclick="requireLogin(() => openMemberCenter())">會員中心</a>
-    <a class="snav-item" onclick="requireLogin(() => { openMemberCenter(); openMcPanel('coupons'); })">優惠券</a>
-    <a class="snav-item" onclick="requireLogin(() => { openMemberCenter(); openMcPanel('points'); })">點數專區</a>
+    <a class="snav-item ma-off-only" onclick="requireLogin(() => openMyBookings())">我的預約</a>
+    <a class="snav-item ma-only" onclick="requireLogin(() => openMemberCenter())">會員中心</a>
+    <a class="snav-item ma-only" onclick="requireLogin(() => { openMemberCenter(); openMcPanel('coupons'); })">優惠券</a>
+    <a class="snav-item ma-only" onclick="requireLogin(() => { openMemberCenter(); openMcPanel('points'); })">點數專區</a>
     <a class="snav-item" onclick="scrollToFooter(event)">聯絡我們</a>
     <!-- 登入 / 會員區 -->
     <div class="snav-auth" style="margin-left:auto;position:relative;">
@@ -2194,7 +2250,7 @@ footer {
       <!-- 已登入 -->
       <div id="member-logged-in" style="display:none;align-items:center;gap:8px;">
         <!-- 條碼快捷按鈕 -->
-        <button onclick="openMemberCenter();setTimeout(()=>openMcPanel('card'),80);" title="會員卡 / 條碼"
+        <button class="ma-only" onclick="openMemberCenter();setTimeout(()=>openMcPanel('card'),80);" title="會員卡 / 條碼"
           style="width:36px;height:36px;border-radius:10px;border:1.5px solid rgba(255,255,255,0.3);background:rgba(255,255,255,0.12);cursor:pointer;display:flex;align-items:center;justify-content:center;flex-shrink:0;transition:background .15s;"
           onmouseover="this.style.background='rgba(255,255,255,0.22)'" onmouseout="this.style.background='rgba(255,255,255,0.12)'">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="rgba(255,255,255,0.9)" stroke-width="1.8" stroke-linecap="square">
@@ -2214,7 +2270,8 @@ footer {
             <div class="md-name" id="dd-name">—</div>
             <div class="md-email" id="dd-email">—</div>
           </div>
-          <div class="member-dropdown-item" onclick="openMemberCenter()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px;"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>會員中心</div>
+          <div class="member-dropdown-item ma-off-only" onclick="openMyBookings()">我的預約</div>
+          <div class="member-dropdown-item ma-only" onclick="openMemberCenter()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:-2px;margin-right:5px;"><path d="M20 21v-2a4 4 0 00-4-4H8a4 4 0 00-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>會員中心</div>
           <div class="member-dropdown-item" onclick="openMemberProfile()">帳號設定</div>
           <div class="member-dropdown-item danger" onclick="memberLogout()">登出</div>
         </div>
@@ -2294,10 +2351,10 @@ footer {
         <span id="hero-badge">閱讀工作空間</span>
       </div>
       <h1 class="hero-title" id="hero-title-el">企業空間・即時預約</h1>
-      <p class="hero-desc" id="hero-desc">提供多種類型空間，彈性時段預約，滿足各種商務需求。加入會員，享有專屬優惠與點數回饋。</p>
+      <p class="hero-desc" id="hero-desc">提供多種類型空間，彈性時段預約，滿足各種商務需求。線上選位、即時確認，三步驟完成預約。</p>
       <div style="display:flex;gap:12px;margin-bottom:32px;flex-wrap:wrap;">
         <button class="hp-btn-primary" onclick="requireLogin(() => scrollToBooking())">立即預約空間</button>
-        <button class="hp-btn-outline" id="hero-login-btn" onclick="openAuthModal('login')">立即登入／申辦會員</button>
+        <button class="hp-btn-outline" id="hero-login-btn" onclick="openAuthModal('login')"><span class="ma-only">立即登入／申辦會員</span><span class="ma-off-only">登入 / 註冊</span></button>
       </div>
       <div class="hero-meta">
         <div class="meta-row"><div class="meta-dot"></div><span id="meta-hours">週一至週五 08:00 – 22:00</span></div>
@@ -2311,10 +2368,20 @@ footer {
       <div class="hvc-stat-row" id="hvc-stat-row" style="display:none;">
         <div class="hvc-stat"><div class="hvc-stat-val" id="hvc-stat-rooms">—</div><div class="hvc-stat-lbl">可用空間</div></div>
         <div class="hvc-stat"><div class="hvc-stat-val">24h</div><div class="hvc-stat-lbl">線上預約</div></div>
-        <div class="hvc-stat"><div class="hvc-stat-val" id="hvc-stat-pts">—</div><div class="hvc-stat-lbl">會員點數</div></div>
+        <div class="hvc-stat ma-only"><div class="hvc-stat-val" id="hvc-stat-pts">—</div><div class="hvc-stat-lbl">會員點數</div></div>
       </div>
-      <div class="hvc-title" style="margin-top:4px;">會員專屬功能</div>
-      <div class="hvc-feature-row">
+      <!-- 精簡模式：預約流程 -->
+      <div class="ma-off-only">
+        <div class="hvc-title" style="margin-top:4px;">如何預約</div>
+        <div class="hvc-steps">
+          <div class="hvc-step"><div class="hvc-step-num">1</div><div><div class="hvc-step-name">選擇空間</div><div class="hvc-step-sub">依人數與用途挑選合適空間</div></div></div>
+          <div class="hvc-step"><div class="hvc-step-num">2</div><div><div class="hvc-step-name">選擇日期與時段</div><div class="hvc-step-sub">即時顯示可預約時段，點選或拖曳即可</div></div></div>
+          <div class="hvc-step"><div class="hvc-step-num">3</div><div><div class="hvc-step-name">填寫資料・送出</div><div class="hvc-step-sub">完成後寄送確認通知</div></div></div>
+        </div>
+        <button class="hvc-cta" onclick="requireLogin(() => scrollToBooking())">開始預約 →</button>
+      </div>
+      <div class="hvc-title ma-only" style="margin-top:4px;">會員專屬功能</div>
+      <div class="hvc-feature-row ma-only">
         <div class="hvc-feature-item">
           <div class="hvc-feat-icon"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="16" y1="2" x2="16" y2="6"/></svg></div>
           <div><div class="hvc-feat-name">空間預約管理</div><div class="hvc-feat-sub">隨時查看・取消・更改</div></div>
@@ -2341,9 +2408,10 @@ footer {
       <div class="hp-login-divider">
         <span class="hp-login-title">您尚未登入喔！</span>
       </div>
-      <div class="hp-login-sub">登入或申辦會員，即可享有完整的空間預約、優惠券、點數回饋與消費紀錄等專屬功能。</div>
+      <div class="hp-login-sub ma-only">登入或申辦會員，即可享有完整的空間預約、優惠券、點數回饋與消費紀錄等專屬功能。</div>
+      <div class="hp-login-sub ma-off-only">登入或免費註冊後，即可線上預約空間並隨時查看預約紀錄。</div>
       <div class="hp-login-btns">
-        <button class="hp-btn-white" onclick="openAuthModal('login')">立即登入／申辦會員</button>
+        <button class="hp-btn-white" onclick="openAuthModal('login')"><span class="ma-only">立即登入／申辦會員</span><span class="ma-off-only">登入 / 註冊</span></button>
       </div>
       <span id="hp-deco-rooms" style="display:none">—</span>
       <span id="hp-deco-pts" style="display:none">10</span>
@@ -2352,7 +2420,7 @@ footer {
 </div>
 
 <!-- HOMEPAGE: Member features grid -->
-<div class="hp-section" id="hp-features-section">
+<div class="hp-section ma-only" id="hp-features-section">
   <div class="hp-section-title">會員專屬功能</div>
   <div class="hp-section-sub">登入後解鎖全部功能，享有完整的預約管理與會員權益。</div>
   <div class="hp-features-grid">
@@ -2392,7 +2460,7 @@ footer {
   <div class="booking-section-head-inner">
     <div>
       <div class="booking-section-head-title" id="txt-step1-title-hp">空間預約</div>
-      <div class="booking-section-head-sub">選擇合適的空間開始預約，需先登入會員</div>
+      <div class="booking-section-head-sub" id="booking-head-sub">選擇合適的空間開始預約，需先登入</div>
     </div>
     <div id="hp-login-gate-hint">
       <button class="hp-btn-primary" onclick="requireLogin(() => scrollToBooking())" style="font-size:13px;padding:10px 22px;">開始預約</button>
@@ -2522,7 +2590,7 @@ footer {
     </div>
 
     <!-- 優惠碼 -->
-    <div class="coupon-apply-box" id="coupon-apply-box">
+    <div class="coupon-apply-box ma-only" id="coupon-apply-box">
       <div class="coupon-apply-label">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 9a1 1 0 011-1h18a1 1 0 011 1v1.5a2.5 2.5 0 000 5V17a1 1 0 01-1 1H3a1 1 0 01-1-1v-1.5a2.5 2.5 0 000-5V9z"/><line x1="9" y1="8" x2="9" y2="16" stroke-dasharray="2 2"/></svg>
         使用優惠券
@@ -2847,10 +2915,10 @@ footer {
 
       <!-- Top bar -->
       <div class="mc-top-bar">
-        <div class="mc-top-title">會員中心</div>
+        <div class="mc-top-title"><span class="ma-only">會員中心</span><span class="ma-off-only">我的帳戶</span></div>
         <div class="mc-top-actions">
           <!-- 會員卡快捷按鈕（eslite 風格方形圖示） -->
-          <button onclick="openMcPanel('card')" title="會員卡 / 條碼" style="
+          <button class="ma-only" onclick="openMcPanel('card')" title="會員卡 / 條碼" style="
             width:40px;height:40px;border-radius:10px;border:1.5px solid #ddd;
             background:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;
             box-shadow:0 1px 4px rgba(0,0,0,0.08);transition:all .15s;flex-shrink:0;
@@ -2874,7 +2942,7 @@ footer {
       <!-- Greeting row -->
       <div class="mc-hi-row">
         <div class="mc-hi-text">Hi，<span id="mc-user-name">載入中</span></div>
-        <div class="mc-tier-badges">
+        <div class="mc-tier-badges ma-only">
           <div class="mc-tier-dot white" id="mc-badge-white" title="白卡">白</div>
           <div class="mc-tier-dot green" id="mc-badge-green" style="display:none;" title="綠卡">綠</div>
           <div class="mc-tier-dot black" id="mc-badge-black" style="display:none;" title="黑卡">黑</div>
@@ -2892,7 +2960,7 @@ footer {
       </div>
 
       <!-- Physical card + info -->
-      <div class="mc-card-section" id="mc-card-box">
+      <div class="mc-card-section ma-only" id="mc-card-box">
         <!-- Left: physical card -->
         <div class="mc-phys-card white" id="mc-phys-card">
           <div class="mc-phys-exclusive">exclusive ✦</div>
@@ -2930,7 +2998,7 @@ footer {
 
       <!-- Menu list -->
       <div class="mc-menu-list">
-        <div class="mc-menu-item" onclick="openMcPanel('points')">
+        <div class="mc-menu-item ma-only" onclick="openMcPanel('points')">
           <div class="mc-menu-icon-wrap" style="background:#fff8e1;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#b8860b" stroke-width="1.8" stroke-linecap="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>
           </div>
@@ -2939,7 +3007,7 @@ footer {
           <span style="font-size:12px;color:var(--ink-60);margin-right:4px;">點</span>
           <span class="mc-menu-arrow">›</span>
         </div>
-        <div class="mc-menu-item" onclick="openMcPanel('coupons')">
+        <div class="mc-menu-item ma-only" onclick="openMcPanel('coupons')">
           <div class="mc-menu-icon-wrap" style="background:#e8f5e9;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#2d7a4f" stroke-width="1.8" stroke-linecap="round"><path d="M2 9a1 1 0 011-1h18a1 1 0 011 1v1.5a2.5 2.5 0 000 5V17a1 1 0 01-1 1H3a1 1 0 01-1-1v-1.5a2.5 2.5 0 000-5V9z"/><line x1="9" y1="8" x2="9" y2="16" stroke-dasharray="2 2"/></svg>
           </div>
@@ -2948,7 +3016,7 @@ footer {
           <span style="font-size:12px;color:var(--ink-60);margin-right:4px;">張</span>
           <span class="mc-menu-arrow">›</span>
         </div>
-        <div class="mc-menu-item" onclick="openMcPanel('redemption')">
+        <div class="mc-menu-item ma-only" onclick="openMcPanel('redemption')">
           <div class="mc-menu-icon-wrap" style="background:#fce4ec;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#c2185b" stroke-width="1.8" stroke-linecap="round"><path d="M20 12V22H4V12"/><path d="M22 7H2v5h20V7z"/><path d="M12 22V7"/><path d="M12 7H7.5a2.5 2.5 0 010-5C11 2 12 7 12 7z"/><path d="M12 7h4.5a2.5 2.5 0 000-5C13 2 12 7 12 7z"/></svg>
           </div>
@@ -2963,21 +3031,21 @@ footer {
           <span class="mc-menu-count" id="mc-menu-bookings"></span>
           <span class="mc-menu-arrow">›</span>
         </div>
-        <div class="mc-menu-item" onclick="openMcPanel('consumption')">
+        <div class="mc-menu-item ma-only" onclick="openMcPanel('consumption')">
           <div class="mc-menu-icon-wrap" style="background:#f3e5f5;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#7b1fa2" stroke-width="1.8" stroke-linecap="round"><path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1V2l-2 1-2-1-2 1-2-1-2 1-2-1z"/><line x1="8" y1="9" x2="16" y2="9"/><line x1="8" y1="13" x2="16" y2="13"/></svg>
           </div>
           <span class="mc-menu-label">消費紀錄</span>
           <span class="mc-menu-arrow" style="margin-left:auto;">›</span>
         </div>
-        <div class="mc-menu-item" onclick="openMcPanel('card')">
+        <div class="mc-menu-item ma-only" onclick="openMcPanel('card')">
           <div class="mc-menu-icon-wrap" style="background:#f0ede8;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#b8860b" stroke-width="1.8" stroke-linecap="round"><rect x="3" y="9" width="3" height="6"/><rect x="7" y="5" width="1.5" height="14"/><rect x="10" y="9" width="2" height="6"/><rect x="13.5" y="5" width="1.5" height="14"/><rect x="16.5" y="9" width="3" height="6"/></svg>
           </div>
           <span class="mc-menu-label">會員卡 / 條碼累點</span>
           <span class="mc-menu-arrow" style="margin-left:auto;">›</span>
         </div>
-        <div class="mc-menu-item" onclick="openCarrierModal()">
+        <div class="mc-menu-item ma-only" onclick="openCarrierModal()">
           <div class="mc-menu-icon-wrap" style="background:#e0f7fa;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#00838f" stroke-width="1.8" stroke-linecap="round"><rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18" stroke-width="2.5"/></svg>
           </div>
@@ -3298,7 +3366,7 @@ footer {
   <div class="footer-main">
     <div>
       <div class="footer-brand-name" id="footer-brand-name">空間預約系統</div>
-      <div class="footer-brand-desc" id="footer-brand-desc">提供企業級空間預約服務，彈性時段、即時確認。加入會員，享有點數回饋與專屬優惠券。</div>
+      <div class="footer-brand-desc" id="footer-brand-desc">提供企業級空間預約服務，彈性時段、即時確認。</div>
       <div class="footer-brand-contact" id="footer-brand-contact">
         <div id="footer-hours">週一至週五 08:00 – 22:00</div>
         <div id="footer-email"></div>
@@ -3309,21 +3377,22 @@ footer {
         <div class="footer-col-title">服務項目</div>
         <ul class="footer-col-links">
           <li><span onclick="scrollToBooking()">空間預約</span></li>
-          <li><span onclick="requireLogin(() => openMemberCenter())">會員中心</span></li>
-          <li><span onclick="requireLogin(() => { openMemberCenter(); openMcPanel('coupons'); })">優惠券</span></li>
-          <li><span onclick="requireLogin(() => { openMemberCenter(); openMcPanel('points'); })">點數專區</span></li>
+          <li class="ma-off-only"><span onclick="requireLogin(() => openMyBookings())">我的預約</span></li>
+          <li class="ma-only"><span onclick="requireLogin(() => openMemberCenter())">會員中心</span></li>
+          <li class="ma-only"><span onclick="requireLogin(() => { openMemberCenter(); openMcPanel('coupons'); })">優惠券</span></li>
+          <li class="ma-only"><span onclick="requireLogin(() => { openMemberCenter(); openMcPanel('points'); })">點數專區</span></li>
         </ul>
       </div>
       <div>
-        <div class="footer-col-title">會員服務</div>
+        <div class="footer-col-title"><span class="ma-only">會員服務</span><span class="ma-off-only">帳戶</span></div>
         <ul class="footer-col-links">
-          <li><span onclick="openAuthModal('login')">會員登入</span></li>
-          <li><span onclick="openAuthModal('register')">免費註冊</span></li>
+          <li class="guest-only"><span onclick="openAuthModal('login')">登入</span></li>
+          <li class="guest-only"><span onclick="openAuthModal('register')">免費註冊</span></li>
           <li><span onclick="requireLogin(() => openMemberProfile())">帳號設定</span></li>
-          <li><span onclick="requireLogin(() => { openMemberCenter(); openMcPanel('consumption'); })">消費紀錄</span></li>
+          <li class="ma-only"><span onclick="requireLogin(() => { openMemberCenter(); openMcPanel('consumption'); })">消費紀錄</span></li>
         </ul>
       </div>
-      <div>
+      <div class="ma-only">
         <div class="footer-col-title">客服支援</div>
         <ul class="footer-col-links">
           <li><span onclick="toggleAiChat()">線上客服</span></li>
@@ -3339,7 +3408,7 @@ footer {
       <div id="footerText">© 2026 空間預約系統 · 版權所有</div>
       <div style="display:flex;gap:20px;">
         <span style="cursor:pointer;transition:color .15s;" onmouseover="this.style.color='var(--gold)'" onmouseout="this.style.color=''">隱私權政策</span>
-        <span onclick="openMemberTerms()" style="cursor:pointer;transition:color .15s;" onmouseover="this.style.color='var(--gold)'" onmouseout="this.style.color=''">會員權益與服務條款</span>
+        <span class="ma-only" onclick="openMemberTerms()" style="cursor:pointer;transition:color .15s;" onmouseover="this.style.color='var(--gold)'" onmouseout="this.style.color=''">會員權益與服務條款</span>
       </div>
     </div>
   </div>
@@ -3434,7 +3503,7 @@ footer {
 @keyframes pls { 0%,100%{opacity:1} 50%{opacity:0.3} }
 </style>
 
-<script data-cfasync="false" src="/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"></script><script>
+<script>
 const API = '';
 const LIFF_ID = '2009193434-BpOSKuw9';
 
@@ -3577,6 +3646,8 @@ async function loadContent() {
     }
     // 聊天視窗顯示控制（預設隱藏，需後台啟用或點選「線上客服」才顯示）
     _chatWidgetEnabled = c.show_chat_widget === '1';
+    _memberAreaPublic = c.member_area_public === '1';
+    applyMemberAreaMode();
     const chatBtn   = document.getElementById('ai-chat-btn');
     const chatPanel = document.getElementById('ai-chat-panel');
     if (chatBtn)   chatBtn.style.display   = _chatWidgetEnabled ? 'flex' : 'none';
@@ -4900,6 +4971,20 @@ let _currentMember = null;
 let _pendingMemberId = null; // for phone verification after register
 let _pendingLoginAction = null;
 
+// ── 會員專區開關：全站開放（後台）或個別會員開放 ──
+let _memberAreaPublic = false;
+function memberAreaOn() {
+  return _memberAreaPublic || !!(_currentMember && _currentMember.member_area_enabled);
+}
+function applyMemberAreaMode() {
+  document.body.classList.toggle('ma-on', memberAreaOn());
+}
+// 精簡模式下的「我的預約」：直接開啟帳戶面板中的預約紀錄
+function openMyBookings() {
+  openMemberCenter();
+  openMcSubPanel('mybookings');
+}
+
 function requireLogin(fn) {
   if (_currentMember) { fn(); return; }
   _pendingLoginAction = fn;
@@ -4924,6 +5009,16 @@ function scrollToFooter(e) {
 function _updateHomepageAuthState() {
   const banner = document.getElementById('hp-login-banner-wrap');
   const heroLoginBtn = document.getElementById('hero-login-btn');
+  document.body.classList.toggle('logged-in', !!_currentMember);
+  const headSub  = document.getElementById('booking-head-sub');
+  const gateHint = document.getElementById('hp-login-gate-hint');
+  if (headSub)  headSub.textContent = _currentMember ? '選擇合適的空間，三步驟完成預約' : '選擇合適的空間開始預約，需先登入';
+  if (gateHint) gateHint.style.display = _currentMember ? 'none' : '';
+  // 已登入：直接展開預約表單（不需再按「開始預約」）
+  if (_currentMember) {
+    const wrapper = document.getElementById('booking-form-wrapper');
+    if (wrapper) wrapper.style.display = '';
+  }
   if (_currentMember) {
     if (banner) banner.style.display = 'none';
     if (heroLoginBtn) heroLoginBtn.style.display = 'none';
@@ -4970,6 +5065,7 @@ function updateMemberUI() {
     const wrapper = document.getElementById('booking-form-wrapper');
     if (wrapper) wrapper.style.display = 'none';
   }
+  applyMemberAreaMode();
   _updateHomepageAuthState();
   _updateMbnAvatar();
 }
@@ -5478,6 +5574,7 @@ function openMemberCenter() {
   if (vipPct) vipPct.textContent = vip;
   closeMcPanel();
   document.getElementById('mcOverlay').classList.add('open');
+  if (!memberAreaOn()) return;   // 精簡模式不載入優惠券 / 點數統計
   _loadMcCouponBadge();
   _loadMcStats();
 }
@@ -5491,7 +5588,9 @@ function handleMcOverlayClick(e) {
   if (e.target === document.getElementById('mcOverlay')) closeMemberCenter();
 }
 
+const _MA_PANELS = ['card', 'coupons', 'points', 'consumption', 'redemption', 'redemption-history'];
 function openMcPanel(name) {
+  if (!memberAreaOn() && _MA_PANELS.includes(name)) { openMcSubPanel('mybookings'); return; }
   const mainView = document.getElementById('mc-main-view');
   if (mainView) mainView.style.display = 'none';
   document.querySelectorAll('.mc-panel').forEach(p => p.classList.remove('open'));
@@ -5965,6 +6064,7 @@ function _renderCarrierOnCard(code) {
 // ── 螢幕亮度提升 ──
 // ── Quick Card Bottom Sheet ──────────────────────────────
 function openQuickCard() {
+  if (!memberAreaOn()) { requireLogin(() => openMyBookings()); return; }
   const overlay = document.getElementById('quick-card-overlay');
   const sheet   = document.getElementById('quick-card-sheet');
   overlay.style.display = 'flex';
@@ -6651,20 +6751,23 @@ window.addEventListener('pageshow', function(e) {
       <div class="mbn-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="16" y1="2" x2="16" y2="6"/></svg></div>
       <div class="mbn-label">預約</div>
     </button>
-    <button class="mbn-item" id="mbn-coupons" onclick="mbnGo('coupons')">
+    <button class="mbn-item ma-only" id="mbn-coupons" onclick="mbnGo('coupons')">
       <div class="mbn-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 9a1 1 0 011-1h18a1 1 0 011 1v1.5a2.5 2.5 0 000 5V17a1 1 0 01-1 1H3a1 1 0 01-1-1v-1.5a2.5 2.5 0 000-5V9z"/><line x1="9" y1="8" x2="9" y2="16" stroke-dasharray="2 2"/></svg></div>
       <div class="mbn-label">優惠券</div>
     </button>
-    <button class="mbn-item" id="mbn-points" onclick="mbnGo('points')">
+    <button class="mbn-item ma-only" id="mbn-points" onclick="mbnGo('points')">
       <div class="mbn-icon"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5"/><line x1="2" y1="8.5" x2="22" y2="8.5"/><line x1="12" y1="2" x2="12" y2="22"/></svg></div>
       <div class="mbn-label">點數</div>
     </button>
     <button class="mbn-item member-item" id="mbn-member" onclick="mbnGo('member')">
       <div class="mbn-icon"><div class="mbn-member-avatar" id="mbn-avatar-letter">我</div></div>
-      <div class="mbn-label">會員中心</div>
+      <div class="mbn-label"><span class="ma-only">會員中心</span><span class="ma-off-only">我的帳戶</span></div>
     </button>
   </div>
 </nav>
 
+<script>
+if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('/sw.js').catch(() => {}));
+</script>
 </body>
 </html>

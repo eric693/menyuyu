@@ -14,7 +14,7 @@ import random
 def tw_now():
     """回傳台灣時間（UTC+8）的 naive datetime，用於所有 default 時間欄位"""""
     return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=8)
-from flask import Flask, request, jsonify, send_from_directory, session
+from flask import Flask, request, jsonify, send_from_directory, session, redirect
 from flask_sqlalchemy import SQLAlchemy
 from flask_cors import CORS
 from sqlalchemy import func
@@ -35,6 +35,8 @@ elif DATABASE_URL.startswith('postgresql://') and '+' not in DATABASE_URL.split(
     DATABASE_URL = DATABASE_URL.replace('postgresql://', 'postgresql+psycopg://', 1)
 app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+# 資料庫重啟後連線池裡的舊連線會失效：取用前先檢查，避免第一個請求回 500
+app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {'pool_pre_ping': True, 'pool_recycle': 1800}
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB
 
 UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), 'static', 'uploads')
@@ -1648,6 +1650,8 @@ class Member(db.Model):
     invite_code           = db.Column(db.String(30), default='')
     vip_discount          = db.Column(db.Integer, default=0)       # 0=無; 85=85折; 90=9折
     vip_card_note         = db.Column(db.String(200), default='')
+    # 會員專區（會員卡/優惠券/點數/消費紀錄）是否對此會員開放；全站預設隱藏
+    show_member_area      = db.Column(db.Boolean, default=False)
 
     def set_password(self, pw):
         self.password_hash = generate_password_hash(pw)
@@ -1677,7 +1681,23 @@ class Member(db.Model):
             'invite_code': self.invite_code or '',
             'vip_discount': self.vip_discount or 0,
             'vip_card_note': self.vip_card_note or '',
+            'show_member_area': bool(self.show_member_area),
+            'member_area_enabled': member_area_enabled_for(self),
         }
+
+
+def member_area_public():
+    """全站是否對所有會員開放會員專區（後台 site_content: member_area_public = '1'）。"""
+    try:
+        return (SiteContent.get('member_area_public') or '0') == '1'
+    except Exception:
+        return False
+
+
+def member_area_enabled_for(m):
+    if m is None:
+        return member_area_public()
+    return member_area_public() or bool(getattr(m, 'show_member_area', False))
 
 
 class Coupon(db.Model):
@@ -2135,6 +2155,68 @@ def upsert_line_user(user_id, display_name=''):
 def index():
     return send_from_directory('static', 'index.html')
 
+
+# ── PWA：manifest／service worker／圖示 ──
+# 名稱與圖示跟著後台「文字內容」的 site_title、logo_url 走；logo 不在 Cloudinary 時用內建圖示。
+def _pwa_icon_url(kind):
+    """kind: icon-192 / icon-512 / maskable-512 / apple-touch-icon"""
+    size = {'icon-192': 192, 'icon-512': 512, 'maskable-512': 512, 'apple-touch-icon': 180}[kind]
+    logo = (SiteContent.get('logo_url') or '').strip()
+    if logo.startswith('https://res.cloudinary.com/') and '/image/upload/' in logo:
+        pad = ',c_pad,b_white' if kind == 'maskable-512' else ',c_fill,g_auto'
+        return logo.replace('/image/upload/', f'/image/upload/w_{size},h_{size}{pad},f_png/', 1)
+    return None
+
+
+@app.route('/icons/<kind>.png')
+def pwa_icon(kind):
+    if kind not in ('icon-192', 'icon-512', 'maskable-512', 'apple-touch-icon'):
+        return '', 404
+    url = _pwa_icon_url(kind)
+    if url:
+        resp = redirect(url, code=302)
+        resp.headers['Cache-Control'] = 'public, max-age=3600'
+        return resp
+    return send_from_directory('static/icons', f'{kind}.png', max_age=3600)
+
+
+@app.route('/manifest.webmanifest')
+def pwa_manifest():
+    is_admin = request.args.get('app') == 'admin'
+    title = (SiteContent.get('site_title') or '會議室預約').strip()
+    icons = [
+        {'src': '/icons/icon-192.png', 'sizes': '192x192', 'type': 'image/png', 'purpose': 'any'},
+        {'src': '/icons/icon-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'any'},
+        {'src': '/icons/maskable-512.png', 'sizes': '512x512', 'type': 'image/png', 'purpose': 'maskable'},
+    ]
+    if is_admin:
+        m = {'id': '/dashboard', 'name': f'{title} 管理後台', 'short_name': '預約後台',
+             'start_url': '/admin?source=pwa', 'description': '會議室預約管理後台',
+             'theme_color': '#0F0F0F', 'background_color': '#F5F2ED'}
+    else:
+        m = {'id': '/', 'name': title, 'short_name': title[:12],
+             'start_url': '/?source=pwa', 'description': '線上預約會議室',
+             'theme_color': '#0F0F0F', 'background_color': '#FFFFFF'}
+    m.update({'scope': '/', 'display': 'standalone', 'orientation': 'any', 'lang': 'zh-TW', 'icons': icons})
+    resp = jsonify(m)
+    resp.headers['Content-Type'] = 'application/manifest+json; charset=utf-8'
+    resp.headers['Cache-Control'] = 'no-cache'
+    return resp
+
+
+@app.route('/sw.js')
+def pwa_sw():
+    resp = send_from_directory('static', 'sw.js', max_age=0)
+    resp.headers['Content-Type'] = 'application/javascript; charset=utf-8'
+    resp.headers['Cache-Control'] = 'no-cache'
+    resp.headers['Service-Worker-Allowed'] = '/'
+    return resp
+
+
+@app.route('/offline.html')
+def pwa_offline():
+    return send_from_directory('static', 'offline.html')
+
 @app.route('/admin')
 def admin_login_page():
     return send_from_directory('static', 'admin_login.html')
@@ -2163,7 +2245,7 @@ def get_site_content():
             'step1_title', 'step2_title', 'step3_title',
             'service_hours', 'contact_phone', 'contact_email', 'footer_text',
             'notice_1', 'notice_2', 'notice_3', 'notice_4', 'notice_5', 'logo_url',
-            'reg_show_email', 'reg_show_phone', 'show_chat_widget',
+            'reg_show_email', 'reg_show_phone', 'show_chat_widget', 'member_area_public',
             'points_per_amount', 'barcode_instructions',
             'label_booked', 'label_cleaning', 'label_blocked']
 
@@ -2171,6 +2253,9 @@ def get_site_content():
     # 預設隱藏聊天視窗（後台可開啟）
     if data.get('show_chat_widget') is None:
         data['show_chat_widget'] = '0'
+    # 會員專區預設對一般消費者隱藏（後台可全站開放，或針對個別會員開放）
+    if not data.get('member_area_public'):
+        data['member_area_public'] = '0'
     # chat_quick_replies：若未設定則回傳預設值
     data['chat_quick_replies'] = SiteContent.get('chat_quick_replies') or \
         '[{"label":"查看空間","text":"有哪些空間可以預約？"},{"label":"LINE 預約","text":"如何用LINE預約？"},{"label":"網頁預約","text":"如何用網頁預約？"},{"label":"費用說明","text":"費用怎麼計算？"}]'
@@ -3987,20 +4072,42 @@ def admin_me():
 
 @app.route('/admin/api/floor-status')
 def admin_floor_status():
+    """樓層時段看板：每間會議室 08:00–22:00 共 28 格（每格 30 分鐘）的狀態。
+
+    cells[i] = {state, booking_id, blocked_id}
+      state: free / pending / confirmed / completed / blocked / closed
+    """
     err = check_admin()
     if err: return err
-    from datetime import datetime as _dt
-    date_str = request.args.get('date', _dt.now().strftime('%Y-%m-%d'))
+    import json as _json
+    date_str = request.args.get('date') or tw_now().strftime('%Y-%m-%d')
+    def _m(t):
+        h, mn = map(int, t.split(':')); return h * 60 + mn
+    def _idx(t):
+        return (_m(t) - 480) // 30
     rooms = Room.query.filter_by(is_active=True).order_by(Room.floor, Room.name).all()
+    all_blocked = BlockedSlot.query.filter_by(date=date_str).all()
     result = []
     for r in rooms:
-        import json as _json
         bookings = Booking.query.filter_by(
             room_id=r.id, date=date_str).filter(
             Booking.status.in_(['pending', 'confirmed', 'completed'])).all()
-        occupied = [False] * 28
+        cells = [{'state': 'free', 'booking_id': None, 'blocked_id': None} for _ in range(28)]
+        # 非服務時段（後台 time_config；沒設定代表全天開放）
+        periods = _get_open_periods(r, date_str)
+        if periods:
+            for i in range(28):
+                s = 480 + i * 30
+                if not any(_m(p['start']) <= s and s + 30 <= _m(p['end']) for p in periods):
+                    cells[i]['state'] = 'closed'
+        # 封鎖時段（room_id 為空 = 全館）
+        blocked = [bl for bl in all_blocked if bl.room_id in (None, r.id)]
+        for bl in blocked:
+            for i in range(max(0, _idx(bl.start_time)), min(28, -(-(_m(bl.end_time) - 480) // 30))):
+                cells[i].update(state='blocked', blocked_id=bl.id, booking_id=None)
+        # 預約（展開多段時段，預約優先於封鎖顯示）
+        bk_out = []
         for b in bookings:
-            # 展開 segments（多段時段）
             segs = []
             if b.segments:
                 try: segs = _json.loads(b.segments)
@@ -4008,24 +4115,101 @@ def admin_floor_status():
             if not segs:
                 segs = [{'start': b.start_time, 'end': b.end_time}]
             for seg in segs:
-                sh, sm = map(int, seg['start'].split(':'))
-                eh, em = map(int, seg['end'].split(':'))
-                si = (sh * 60 + sm - 480) // 30
-                ei = (eh * 60 + em - 480) // 30
-                for i in range(max(0, si), min(28, ei)):
-                    occupied[i] = True
+                for i in range(max(0, _idx(seg['start'])), min(28, -(-(_m(seg['end']) - 480) // 30))):
+                    cells[i].update(state=b.status, booking_id=b.id, blocked_id=None)
+            bk_out.append({
+                'id': b.id, 'number': b.booking_number, 'status': b.status,
+                'name': b.customer_name, 'phone': b.customer_phone,
+                'email': b.customer_email or '', 'department': b.department or '',
+                'start': b.start_time, 'end': b.end_time, 'segments': segs,
+                'attendees': b.attendees, 'purpose': b.purpose or '', 'note': b.note or '',
+                'total_price': b.total_price or 0,
+            })
         result.append({
             'id': r.id, 'name': r.name,
             'floor': r.floor or '未分層',
             'capacity': r.capacity,
+            'capacity_label': (f'{r.capacity_min}~{r.capacity} 人' if r.capacity_min else f'{r.capacity} 人'),
             'room_type': r.room_type or '',
-            'slots': occupied,
-            'bookings': [{'start': b.start_time, 'end': b.end_time,
-                          'segments': b.segments,
-                          'name': b.customer_name,
-                          'number': b.booking_number} for b in bookings]
+            'hourly_rate': r.hourly_rate or 0,
+            'slots': [c['state'] != 'free' for c in cells],   # 舊欄位，保留相容
+            'cells': cells,
+            'bookings': bk_out,
+            'blocked': [{'id': bl.id, 'start': bl.start_time, 'end': bl.end_time,
+                         'reason': bl.reason or '', 'all_rooms': bl.room_id is None}
+                        for bl in blocked],
         })
     return jsonify({'date': date_str, 'rooms': result})
+
+
+@app.route('/admin/api/bookings', methods=['POST'])
+def admin_create_booking():
+    """後台直接建立預約（電話／現場預約）。
+
+    不套用前台限制（最低時數、提前預約、開放時段），但仍檢查與既有預約、
+    清潔緩衝、封鎖時段的衝突。預設不通知客人，勾選 notify 才發送。"""
+    err = check_admin()
+    if err: return err
+    import re as _re
+    d = request.get_json() or {}
+    room = Room.query.get(d.get('room_id'))
+    if not room:
+        return jsonify({'error': '找不到此會議室'}), 404
+    date_s  = (d.get('date') or '').strip()
+    start_t = (d.get('start_time') or '').strip()
+    end_t   = (d.get('end_time') or '').strip()
+    if not _re.match(r'^\d{4}-\d{2}-\d{2}$', date_s):
+        return jsonify({'error': '日期格式錯誤'}), 400
+    if not (_re.match(r'^\d{2}:\d{2}$', start_t) and _re.match(r'^\d{2}:\d{2}$', end_t)):
+        return jsonify({'error': '時間格式錯誤'}), 400
+    def _m(t):
+        h, mn = map(int, t.split(':')); return h * 60 + mn
+    if _m(end_t) <= _m(start_t):
+        return jsonify({'error': '結束時間必須晚於開始時間'}), 400
+    name  = (d.get('name') or '').strip()
+    phone = (d.get('phone') or '').strip()
+    if not name or not phone:
+        return jsonify({'error': '請填寫姓名與電話'}), 400
+    status = d.get('status') if d.get('status') in ('pending', 'confirmed') else 'confirmed'
+    dur = (_m(end_t) - _m(start_t)) / 60
+    original_price = max(0, int(dur * (room.hourly_rate or 0)))
+    price = original_price
+    if d.get('total_price') not in (None, ''):
+        try: price = max(0, int(d['total_price']))
+        except (TypeError, ValueError): return jsonify({'error': '金額格式錯誤'}), 400
+    lu = LineUser.query.filter_by(phone=phone).first()
+    with _get_booking_lock(room.id, date_s):
+        if not check_availability(room.id, date_s, start_t, end_t):
+            return jsonify({'error': '此時段與既有預約、清潔緩衝或封鎖時段衝突'}), 400
+        b = Booking(
+            booking_number=generate_booking_number(), room_id=room.id,
+            customer_name=name, customer_phone=phone,
+            customer_email=(d.get('email') or '').strip(),
+            department=(d.get('department') or '').strip(),
+            date=date_s, start_time=start_t, end_time=end_t, duration=dur,
+            original_price=original_price, total_price=price,
+            discount_amount=max(0, original_price - price),
+            attendees=int(d.get('attendees') or 1),
+            purpose=(d.get('purpose') or '').strip(),
+            note=(d.get('note') or '').strip() or '後台建立',
+            status=status,
+            line_user_id=lu.line_user_id if lu else None,
+        )
+        db.session.add(b)
+        db.session.commit()
+    if status == 'confirmed':
+        _award_booking_points(b)
+    if d.get('notify'):
+        try:
+            if b.line_user_id:
+                push_line(b.line_user_id, [flex_booking_confirm(b)])
+            if b.customer_email:
+                tag = '【預約待審核】' if b.status == 'pending' else '【預約確認】'
+                send_email(b.customer_email, f'{tag}{room.name} – {b.date}', _booking_email_html(b))
+            send_sms(b.customer_phone, _booking_sms_body(b))
+        except Exception as ne:
+            print(f'[admin_create_booking notify] {ne}')
+    return jsonify({'success': True, 'booking': b.to_dict()}), 201
 
 
 @app.route('/admin/api/rooms', methods=['GET'])
@@ -4768,6 +4952,7 @@ with app.app_context():
                 'invite_code':            "ALTER TABLE members ADD COLUMN invite_code VARCHAR(30) DEFAULT ''",
                 'vip_discount':           'ALTER TABLE members ADD COLUMN vip_discount INTEGER DEFAULT 0',
                 'vip_card_note':          "ALTER TABLE members ADD COLUMN vip_card_note VARCHAR(200) DEFAULT ''",
+                'show_member_area':       'ALTER TABLE members ADD COLUMN show_member_area BOOLEAN DEFAULT FALSE',
             }
             for col, sql in _member_cols.items():
                 if col not in _mb_cols:
@@ -5008,6 +5193,60 @@ def admin_update_booking(bid):
         et = (d['end_time'] or '').strip()
         if et and not _re.match(r'^\d{2}:\d{2}$', et):
             return jsonify({'error': '結束時間格式錯誤，請使用 HH:MM'}), 400
+    # ── 時段衝突檢查（改了會議室／日期／時間才檢查；已取消的預約不佔時段）──
+    import json as _json
+    new_room  = int(d['room_id']) if d.get('room_id') else b.room_id
+    new_date  = (d.get('date') or '').strip() or b.date
+    new_start = (d.get('start_time') or '').strip() or b.start_time
+    new_end   = (d.get('end_time') or '').strip() or b.end_time
+    def _mm(t):
+        h, mn = map(int, t.split(':')); return h * 60 + mn
+    if _mm(new_end) <= _mm(new_start):
+        return jsonify({'error': '結束時間必須晚於開始時間'}), 400
+    times_changed = (new_start, new_end) != (b.start_time, b.end_time)
+    slot_changed  = times_changed or new_room != b.room_id or new_date != b.date
+    # 分段預約：只搬會議室／日期時保留分段；改了起訖時間就合併成一段連續時段
+    old_segs = []
+    if b.segments:
+        try: old_segs = _json.loads(b.segments) or []
+        except Exception: old_segs = []
+    new_segs = old_segs if (old_segs and not times_changed) else [{'start': new_start, 'end': new_end}]
+    lock = _get_booking_lock(new_room, new_date)
+    lock.acquire()
+    try:
+        if slot_changed and b.status != 'cancelled' and not d.get('force'):
+            conflict = _describe_slot_conflict(new_room, new_date, new_segs, exclude_id=b.id)
+            if conflict:
+                return jsonify({'error': f'時段衝突：{conflict}', 'conflict': conflict}), 409
+        if times_changed:
+            b.segments = None
+            b.duration = (_mm(new_end) - _mm(new_start)) / 60
+        return _apply_booking_patch(b, d)
+    finally:
+        lock.release()
+
+
+def _describe_slot_conflict(room_id, date, segs, exclude_id=None):
+    """回傳第一個衝突的說明文字；沒有衝突回傳 None。規則同 check_availability（含清潔緩衝、封鎖）。"""
+    def m(t): h, mn = map(int, t.split(':')); return h * 60 + mn
+    buffer, bws, blocked = _load_slot_context(room_id, date, exclude_id)
+    for seg in segs:
+        s, e = m(seg['start']), m(seg['end'])
+        for ob, osegs in bws:
+            for os_ in osegs:
+                if not (e <= m(os_['start']) or s >= m(os_['end']) + buffer):
+                    tail = f'（含清潔緩衝 {buffer} 分鐘）' if buffer and s >= m(os_['end']) else ''
+                    return (f'與 {ob.booking_number} {ob.customer_name} '
+                            f'{os_["start"]}–{os_["end"]} 重疊{tail}')
+        for bl in blocked:
+            if not (e <= m(bl.start_time) or s >= m(bl.end_time)):
+                scope = '全館' if bl.room_id is None else '此會議室'
+                why = f'：{bl.reason}' if bl.reason else ''
+                return f'{scope}封鎖時段 {bl.start_time}–{bl.end_time}{why}'
+    return None
+
+
+def _apply_booking_patch(b, d):
     if 'customer_name'  in d: b.customer_name  = (d['customer_name'] or '').strip()
     if 'customer_phone' in d: b.customer_phone = (d['customer_phone'] or '').strip()
     if 'customer_email' in d: b.customer_email = (d['customer_email'] or '').strip() or None
@@ -5624,6 +5863,7 @@ def admin_update_member(mid):
     if 'name'  in d: m.name  = (d['name'] or '').strip()
     if 'email' in d: m.email = new_email
     if 'phone' in d: m.phone = new_phone
+    if 'show_member_area' in d: m.show_member_area = bool(d['show_member_area'])
     if d.get('password'):
         m.set_password(d['password'].strip())
     db.session.commit()
@@ -5811,6 +6051,7 @@ def _get_current_member():
 def member_get_coupons():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
+    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
     mcs = MemberCoupon.query.filter_by(member_id=m.id).order_by(MemberCoupon.created_at.desc()).all()
     result = []
     for mc in mcs:
@@ -5901,6 +6142,7 @@ def coupon_validate():
 def member_claim_coupon():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
+    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
     code = (request.get_json() or {}).get('code', '').strip().upper()
     c = Coupon.query.filter_by(code=code, is_active=True).first()
     if not c: return jsonify({'error': '優惠碼不存在或已停用'}), 404
@@ -5918,6 +6160,7 @@ def member_claim_coupon():
 def member_get_points():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
+    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
     txs = PointTransaction.query.filter_by(member_id=m.id).order_by(PointTransaction.created_at.desc()).limit(100).all()
     return jsonify({
         'balance': m.points or 0,
@@ -5932,6 +6175,7 @@ def member_get_points():
 def member_get_consumption():
     m = _get_current_member()
     if not m: return jsonify({'error': '請先登入'}), 401
+    if not member_area_enabled_for(m): return jsonify({'error': '此功能尚未開放'}), 403
     cond = []
     if m.phone: cond.append(Booking.customer_phone == m.phone)
     if m.email: cond.append(Booking.customer_email == m.email)
