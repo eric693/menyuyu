@@ -67,7 +67,7 @@ const ADMIN_HELP = {
   lineusers: `
     <p><b>用途：</b>管理加入官方帳號的 LINE 用戶，並可發送廣播。</p>
     <ul>
-      <li><b>新增：</b>用戶加官方帳號好友或用 LINE 登入網站時會自動加入，不需手動新增。</li>
+      <li><b>新增：</b>用戶加官方帳號好友或用 LINE 登入網站時會自動加入；也可用「＋ 新增」手動輸入 LINE userId。</li>
       <li><b>編輯：</b>可修改顯示名稱與綁定手機。</li>
       <li><b>設為管理員：</b>管理員的 LINE 會收到每一筆新預約通知。</li>
       <li><b>刪除、搜尋、篩選：</b>依名稱或手機搜尋，依類型（管理員／一般）篩選。</li>
@@ -108,7 +108,7 @@ const ADMIN_HELP = {
       <li><b>手動調整：</b>輸入會員與點數（正數加點、負數扣點）及原因，按「調整」。</li>
       <li><b>點數明細：</b>可搜尋會員、依類型與日期篩選。</li>
     </ul>
-    <p class="help-note">點數明細是帳務紀錄，為避免帳目錯亂不提供編輯或刪除；如需更正請用「手動調整」補正。</p>`,
+    <p class="help-note">點數明細是帳務紀錄，建議用「手動調整」補正。必要時超級管理員可刪除單筆明細，刪除會同時從會員餘額沖回該筆點數。</p>`,
   consumption: `
     <p><b>用途：</b>依期間統計營收與消費明細（資料來自預約）。</p>
     <ul>
@@ -160,7 +160,7 @@ const ADMIN_HELP = {
       <li><b>搜尋／篩選：</b>依帳號、成功／失敗、日期區間。</li>
       <li>若看到不認識的 IP 或大量失敗，請盡快更改密碼。</li>
     </ul>
-    <p class="help-note">登入紀錄是安全稽核資料，不提供新增、編輯或刪除。</p>`,
+    <p class="help-note">登入紀錄是安全稽核資料，只有超級管理員能刪除（單筆或「批次刪除」某日期之前的紀錄）。</p>`,
 };
 
 (function injectStyles() {
@@ -388,7 +388,62 @@ async function deleteChatSession(sid) {
   loadChatSessions();
 }
 
+// ── 超級管理員：刪除點數明細／登入紀錄；手動新增 LINE 用戶 ──
+async function deletePointTx(id) {
+  if (!confirm('確定刪除這筆點數明細？\n刪除後會同時從會員點數餘額沖回這筆點數。')) return;
+  const err = await xmJSON(`/admin/api/points/transactions/${id}`, 'DELETE');
+  if (err) { toast(err, 'error'); return; }
+  toast('已刪除並沖回點數');
+  if (typeof loadPointsPage === 'function') loadPointsPage(); else location.reload();
+}
+async function deleteLoginLog(id) {
+  if (!confirm('確定刪除這筆登入紀錄？')) return;
+  const err = await xmJSON(`/admin/api/login-logs/${id}`, 'DELETE');
+  if (err) { toast(err, 'error'); return; }
+  toast('已刪除'); loadLoginLogs();
+}
+function openBulkDeleteLogs() {
+  openFormModal({
+    title: '批次刪除登入紀錄', submitText: '刪除',
+    fields: [{ key: 'before', label: '刪除此日期之前的所有紀錄', type: 'date', required: true, full: true }],
+    onSubmit: async v => {
+      if (!confirm(`確定刪除 ${v.before} 之前的所有登入紀錄？無法復原。`)) return '已取消';
+      const res = await fetch('/admin/api/login-logs/bulk-delete', { method: 'POST', headers: { ...H, 'Content-Type': 'application/json' }, body: JSON.stringify({ before: v.before }) });
+      const d = await res.json().catch(() => ({}));
+      if (!res.ok) return d.error || '刪除失敗';
+      toast(`已刪除 ${d.deleted} 筆`); loadLoginLogs();
+    },
+  });
+}
+function openNewLineUserModal() {
+  openFormModal({
+    title: '新增 LINE 用戶', submitText: '新增',
+    fields: [
+      { key: 'line_user_id', label: 'LINE userId（U 開頭 33 碼）', required: true, full: true, placeholder: 'Uxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' },
+      { key: 'display_name', label: '顯示名稱' },
+      { key: 'phone', label: '綁定手機', type: 'tel' },
+    ],
+    onSubmit: async v => {
+      const err = await xmJSON('/admin/api/line-users', 'POST', v);
+      if (!err) { toast('已新增'); loadLineUsers(); }
+      return err;
+    },
+  });
+}
+async function detectSuperadmin() {
+  try {
+    const me = await (await fetch('/admin/api/me', { headers: H })).json();
+    window._isSuper = me.role === 'superadmin';
+  } catch { window._isSuper = false; }
+  if (window._isSuper) {
+    const lh = document.querySelector('#page-logs .card-head > div:last-child');
+    if (lh && !lh.querySelector('[data-xl]')) lh.insertAdjacentHTML('beforeend', '<button class="btn btn-sm" data-xl style="background:var(--red-light);color:var(--red);" onclick="openBulkDeleteLogs()">批次刪除</button>');
+  }
+}
+
 function addToolbarButtons() {
+  const lu = document.querySelector('#page-lineusers .card-head > div:last-child');
+  if (lu && !lu.querySelector('[data-xlu]')) lu.insertAdjacentHTML('beforeend', '<button class="btn btn-primary btn-sm" data-xlu onclick="openNewLineUserModal()">＋ 新增</button>');
   const bh = document.querySelector('#page-bookings .card-head');
   if (bh && !bh.querySelector('[data-xb]')) {
     bh.style.display = 'flex'; bh.style.justifyContent = 'space-between'; bh.style.alignItems = 'center';
@@ -404,6 +459,7 @@ function adminExtrasInit() {
   injectHelp();
   setupListTools();
   addToolbarButtons();
+  detectSuperadmin();
 }
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', adminExtrasInit);
 else adminExtrasInit();

@@ -1930,6 +1930,19 @@ def check_admin():
     return jsonify({'error': 'Unauthorized'}), 401
 
 
+def require_superadmin():
+    """僅超級管理員可執行（刪除帳務／稽核紀錄等）。回傳錯誤 response 或 None。"""
+    err = check_admin()
+    if err:
+        return err
+    if session.get('admin_user_id') == 0:
+        return None
+    u = get_current_admin()
+    if u and getattr(u, 'role', '') == 'superadmin':
+        return None
+    return jsonify({'error': '此操作僅限超級管理員'}), 403
+
+
 def get_current_admin():
     if session.get('admin_user_id'):
         uid = session['admin_user_id']
@@ -5132,6 +5145,27 @@ def admin_toggle_line_admin(uid):
     db.session.commit()
     return jsonify(lu.to_dict())
 
+@app.route('/admin/api/line-users', methods=['POST'])
+def admin_create_line_user():
+    """手動新增 LINE 用戶（需提供 LINE userId，例：U 開頭 33 碼）"""
+    err = check_admin()
+    if err: return err
+    import re as _re
+    d = request.get_json() or {}
+    uid = (d.get('line_user_id') or '').strip()
+    if not _re.match(r'^U[0-9a-f]{32}$', uid):
+        return jsonify({'error': 'LINE userId 格式不正確（U 開頭，共 33 碼）'}), 400
+    if LineUser.query.filter_by(line_user_id=uid).first():
+        return jsonify({'error': '此 LINE 用戶已存在'}), 400
+    ph = (d.get('phone') or '').strip().replace('-', '').replace(' ', '') or None
+    if ph and (not ph.isdigit() or len(ph) < 8):
+        return jsonify({'error': '手機號碼格式不正確'}), 400
+    lu = LineUser(line_user_id=uid, display_name=(d.get('display_name') or '').strip()[:100], phone=ph)
+    db.session.add(lu)
+    db.session.commit()
+    return jsonify({'success': True, 'user': lu.to_dict()}), 201
+
+
 @app.route('/admin/api/line-users/<uid>', methods=['PATCH'])
 def admin_update_line_user(uid):
     """編輯 LINE 用戶（顯示名稱、綁定手機）"""
@@ -6017,6 +6051,48 @@ def admin_chat_toggle_mode(sid):
     s.is_human_mode = d.get('is_human_mode', not s.is_human_mode)
     db.session.commit()
     return jsonify({'success': True, 'is_human_mode': s.is_human_mode})
+
+
+@app.route('/admin/api/points/transactions/<int:tid>', methods=['DELETE'])
+def admin_delete_point_transaction(tid):
+    """刪除點數明細（僅超級管理員）。預設同時沖回會員點數餘額。"""
+    err = require_superadmin()
+    if err: return err
+    t = PointTransaction.query.get_or_404(tid)
+    reverse = request.args.get('reverse', '1') != '0'
+    m = Member.query.get(t.member_id)
+    if reverse and m:
+        m.points = max(0, (m.points or 0) - (t.points or 0))
+    db.session.delete(t)
+    db.session.commit()
+    return jsonify({'success': True, 'balance': (m.points if m else None)})
+
+
+@app.route('/admin/api/login-logs/<int:lid>', methods=['DELETE'])
+def admin_delete_login_log(lid):
+    err = require_superadmin()
+    if err: return err
+    AdminLoginLog.query.filter_by(id=lid).delete()
+    db.session.commit()
+    return jsonify({'success': True})
+
+
+@app.route('/admin/api/login-logs/bulk-delete', methods=['POST'])
+def admin_bulk_delete_login_logs():
+    """批次刪除登入紀錄（僅超級管理員）：ids 陣列，或 before 日期（刪除該日之前）"""
+    err = require_superadmin()
+    if err: return err
+    d = request.get_json() or {}
+    q = AdminLoginLog.query
+    if d.get('ids'):
+        q = q.filter(AdminLoginLog.id.in_([int(x) for x in d['ids']]))
+    elif d.get('before'):
+        q = q.filter(AdminLoginLog.login_at < datetime.strptime(d['before'], '%Y-%m-%d'))
+    else:
+        return jsonify({'error': '請指定要刪除的紀錄'}), 400
+    n = q.delete(synchronize_session=False)
+    db.session.commit()
+    return jsonify({'success': True, 'deleted': n})
 
 
 @app.route('/admin/api/chat/sessions/<int:sid>', methods=['DELETE'])

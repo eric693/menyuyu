@@ -4887,7 +4887,7 @@ async function loadLoginLogs() {
             <td>${l.success ? '<span style="color:var(--green);font-weight:600;">✓ 成功</span>' : '<span style="color:var(--red);font-weight:600;">✗ 失敗</span>'}</td>
             <td style="font-family:monospace;font-size:12px;white-space:nowrap;">${l.ip_address||'—'}</td>
             <td style="font-size:13px;white-space:nowrap;">${[l.country,l.city].filter(Boolean).join(' ')||'—'}</td>
-            <td style="font-size:12px;color:var(--ink-60);white-space:normal;word-break:break-word;min-width:220px;">${parseUA(l.user_agent)}<br><span style="font-size:11px;opacity:.6;" title="${(l.user_agent||'').replace(/"/g,'&quot;')}">${l.user_agent||''}</span></td>
+            <td style="font-size:12px;color:var(--ink-60);white-space:normal;word-break:break-word;min-width:220px;">${parseUA(l.user_agent)}<br><span style="font-size:11px;opacity:.6;" title="${(l.user_agent||'').replace(/"/g,'&quot;')}">${l.user_agent||''}</span>${window._isSuper ? `<br><button class="btn btn-sm" style="background:var(--red-light);color:var(--red);padding:2px 8px;font-size:11px;margin-top:4px;" onclick="deleteLoginLog(${l.id})">刪除</button>` : ''}</td>
           </tr>`; }).join('')}
         </tbody>
       </table>
@@ -5268,7 +5268,7 @@ async function loadPointsPage() {
         <td style="font-size:12px;color:var(--ink-60);font-family:monospace;">${t.member_number}</td>
         <td><span style="background:${(typeColor[t.type]||'var(--ink)')}22;color:${typeColor[t.type]||'var(--ink)'};padding:2px 8px;border-radius:4px;font-size:12px;font-weight:600;">${typeLabel[t.type]||t.type}</span></td>
         <td style="font-weight:700;color:${t.points>0?'var(--green)':'var(--red)'};">${t.points>0?'+':''}${t.points}</td>
-        <td style="font-size:12px;color:var(--ink-60);">${t.description}</td>
+        <td style="font-size:12px;color:var(--ink-60);">${t.description}${window._isSuper ? ` <button class="btn btn-sm" style="background:var(--red-light);color:var(--red);padding:2px 8px;font-size:11px;margin-left:6px;" onclick="deletePointTx(${t.id})">刪除</button>` : ''}</td>
       </tr>`).join('') : '<tr><td colspan="6" style="text-align:center;padding:30px;color:var(--ink-60);">尚無點數記錄</td></tr>';
   } catch(e) {
     tbody.innerHTML = '<tr><td colspan="6" style="color:var(--red);text-align:center;padding:20px;">載入失敗</td></tr>';
@@ -6699,6 +6699,6 @@ window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); _pwaPr
 window.addEventListener('appinstalled', () => { document.getElementById('pwaInstallBtn').style.display = 'none'; toast('已安裝到桌面'); });
 async function pwaInstall() { if (!_pwaPrompt) return; _pwaPrompt.prompt(); await _pwaPrompt.userChoice; _pwaPrompt = null; document.getElementById('pwaInstallBtn').style.display = 'none'; }
 </script>
-<script src="/static/admin_extras.js?v=20261128"></script>
+<script src="/static/admin_extras.js?v=20261128b"></script>
 </body>
 </html>
