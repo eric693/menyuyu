@@ -6622,6 +6622,14 @@ def member_update_profile():
     return jsonify({'success': True, 'member': m.to_dict()})
 
 
+def _purge_member(m):
+    """刪除會員前先清掉關聯資料（點數明細、會員優惠券、兌換紀錄），避免外鍵錯誤。"""
+    PointTransaction.query.filter_by(member_id=m.id).delete(synchronize_session=False)
+    MemberCoupon.query.filter_by(member_id=m.id).delete(synchronize_session=False)
+    RedemptionRecord.query.filter_by(member_id=m.id).delete(synchronize_session=False)
+    db.session.delete(m)
+
+
 @app.route('/api/members/me', methods=['DELETE'])
 def member_delete_account():
     m = _member_session_check()
@@ -6632,7 +6640,7 @@ def member_delete_account():
     if m.password_hash and not m.check_password(pw):
         return jsonify({'error': '密碼錯誤，無法刪除帳號'}), 400
     session.pop('member_id', None)
-    db.session.delete(m)
+    _purge_member(m)
     db.session.commit()
     return jsonify({'success': True})
 
@@ -6835,7 +6843,7 @@ def admin_delete_member(mid):
                                   Booking.status.in_(['pending', 'confirmed'])).count()
         if _n:
             return jsonify({'error': f'此會員還有 {_n} 筆尚未使用的預約，請先取消或完成這些預約再刪除', 'future_bookings': _n}), 400
-    db.session.delete(m)
+    _purge_member(m)
     db.session.commit()
     return jsonify({'success': True})
 
@@ -7811,6 +7819,12 @@ def admin_delete_redemption_item(item_id):
     item = RedemptionItem.query.get(item_id)
     if not item:
         return jsonify({'error': '商品不存在'}), 404
+    if RedemptionRecord.query.filter_by(item_id=item.id).first():
+        # 已有會員兌換過：保留紀錄，改為停用（前台不再顯示）
+        item.is_active = False
+        db.session.commit()
+        return jsonify({'success': True, 'deactivated': True,
+                        'message': '此商品已有兌換紀錄，已改為「停用」以保留會員的兌換紀錄'})
     db.session.delete(item)
     db.session.commit()
     return jsonify({'success': True})

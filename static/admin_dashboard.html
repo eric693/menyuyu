@@ -6633,7 +6633,10 @@ async function saveRedemptionItem() {
 async function deleteRedemptionItem(id, name) {
   if (!confirm(`確定刪除「${name}」？此操作無法還原。`)) return;
   try {
-    await fetch(`/admin/api/redemption/items/${id}`, { method: 'DELETE', credentials: 'include' });
+    const res = await fetch(`/admin/api/redemption/items/${id}`, { method: 'DELETE', credentials: 'include' });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) { toast(d.error || '刪除失敗', 'error'); return; }
+    toast(d.message || '已刪除');
     loadAdminRedemptionItems();
   } catch(e) { alert('刪除失敗'); }
 }
