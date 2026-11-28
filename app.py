@@ -470,7 +470,7 @@ def _booking_sms_body(booking) -> str:
     room = booking.room.name if booking.room else '—'
     tag = '【預約待審核】' if getattr(booking, 'status', 'pending') == 'pending' else '【預約確認】'
     return (f'{tag}{room}\n'
-            f'日期：{booking.date} {booking.start_time}–{booking.end_time}\n'
+            f'日期：{booking.date} {_fmt_segments(booking)}\n'
             f'編號：{booking.booking_number}\n'
             f'如需取消請提前 2 小時告知。')
 
@@ -3319,6 +3319,73 @@ def flex_select_slot(room_name: str, date_str: str,
     }
 
 
+def _line_block_state(room, date_str, selected):
+    """LINE 時段制：回傳 (cfg, 可預約 dict, 已選 id 依時間排序, 價格, 套用說明)。"""
+    cfg = room_block_config(room)
+    avail = {b['id']: _block_open(room, date_str, b) for b in cfg['blocks']}
+    bmap = {b['id']: b for b in cfg['blocks']}
+    sel = sorted((x for x in dict.fromkeys(selected or []) if x in bmap),
+                 key=lambda x: _seg_range(bmap[x]['start'], bmap[x]['end'])[0])
+    price, labels = calc_block_price(cfg, sel) if sel else (0, [])
+    return cfg, avail, sel, price, labels
+
+
+def flex_select_blocks(room, date_str: str, selected: list) -> dict:
+    """Step 3（時段制）：點選時段可複選，再按「下一步」"""
+    from datetime import datetime as _dt
+    try:
+        d = _dt.strptime(date_str, '%Y-%m-%d')
+        date_fmt = f'{d.month}/{d.day} 週{"一二三四五六日"[d.weekday()]}'
+    except Exception:
+        date_fmt = date_str
+    cfg, avail, sel, price, labels = _line_block_state(room, date_str, selected)
+    rows = []
+    for b in cfg['blocks']:
+        cross = '（隔日）' if _seg_range(b['start'], b['end'])[1] > 24 * 60 else ''
+        label = f"{b['name']}  {b['start']}–{b['end']}{cross}"
+        on = b['id'] in sel
+        if not avail[b['id']]:
+            rows.append({'type': 'box', 'layout': 'horizontal', 'paddingTop': '10px', 'paddingBottom': '10px',
+                         'contents': [
+                             {'type': 'text', 'text': label, 'size': 'sm', 'color': '#AAAAAA', 'flex': 5, 'wrap': True},
+                             {'type': 'text', 'text': '已額滿', 'size': 'xs', 'color': '#AAAAAA', 'flex': 2, 'align': 'end'}]})
+            continue
+        rows.append({'type': 'box', 'layout': 'horizontal', 'paddingAll': '10px', 'cornerRadius': '8px',
+                     'margin': 'sm', 'backgroundColor': _C['teal'] if on else '#FFFFFF',
+                     'borderWidth': '1px', 'borderColor': _C['teal'] if on else _C['border'],
+                     'action': {'type': 'message', 'label': b['name'][:20], 'text': f"選時段 {b['id']}"},
+                     'contents': [
+                         {'type': 'text', 'text': ('✓ ' if on else '') + label, 'size': 'sm', 'weight': 'bold',
+                          'color': '#FFFFFF' if on else _C['teal'], 'flex': 5, 'wrap': True},
+                         {'type': 'text', 'text': f"${b['price']}", 'size': 'sm', 'align': 'end',
+                          'color': '#FFFFFF' if on else _C['ink'], 'flex': 2}]})
+    combos = [f"{c['name']}（{'＋'.join(next((b['name'] for b in cfg['blocks'] if b['id'] == x), x) for x in c['blocks'])}）${c['price']}"
+              for c in cfg.get('combos', [])]
+    body = [
+        {'type': 'text', 'text': '點選時段（可複選，再點一次取消）', 'size': 'sm', 'color': _C['teal'], 'weight': 'bold', 'wrap': True},
+        *rows,
+    ]
+    if combos:
+        body += [_divider(), {'type': 'text', 'text': '組合優惠：' + '、'.join(combos), 'size': 'xs',
+                              'color': _C['ink60'], 'wrap': True, 'margin': 'md'}]
+    if sel:
+        body += [_divider(), _row('已選', '、'.join(next(b['name'] for b in cfg['blocks'] if b['id'] == x) for x in sel)),
+                 _row('金額', f'NT$ {price:,}' + (f"（{'＋'.join(labels)}）" if labels else ''))]
+    footer = ([_btn(f'下一步（NT$ {price:,}）', 'message', '確定時段')] if sel else []) + \
+             [_btn('取消預約', 'message', '取消預約', bg='#888888')]
+    return {
+        'type': 'flex', 'altText': f'{date_fmt} 選擇時段',
+        'contents': {
+            'type': 'bubble', 'size': 'mega',
+            'header': _header_box(f'{date_fmt}  ·  {room.name}', 'Step 3 / 7  ·  選擇時段'),
+            'body': {'type': 'box', 'layout': 'vertical', 'backgroundColor': _C['bg'],
+                     'paddingAll': '12px', 'spacing': 'none', 'contents': body},
+            'footer': {'type': 'box', 'layout': 'vertical', 'backgroundColor': _C['bg'],
+                       'paddingAll': '12px', 'spacing': 'sm', 'contents': footer},
+        }
+    }
+
+
 def flex_input_name() -> dict:
     """Step 4a：輸入姓名"""
     return {
@@ -3429,14 +3496,19 @@ def flex_confirm_booking(sess: dict) -> dict:
     except Exception:
         date_fmt = date_str
 
+    if sess.get('blocks'):
+        start_t, end_t = sess.get('blocks_text', ''), ''
+        price_txt = f"NT$ {int(sess.get('block_price', 0)):,}" + (
+            f"（{sess['block_labels']}）" if sess.get('block_labels') else '')
     # 計算金額
-    try:
+    elif True:
+      try:
         sh, sm = map(int, start_t.split(':'))
         eh, em = map(int, end_t.split(':'))
         dur = (eh * 60 + em - sh * 60 - sm) / 60
         price = int(dur * sess.get('hourly_rate', 0))
         price_txt = f'NT$ {price:,}  /{  _fmt_duration(dur)}'
-    except Exception:
+      except Exception:
         price_txt = '—'
 
     return {
@@ -3451,7 +3523,7 @@ def flex_confirm_booking(sess: dict) -> dict:
                 'contents': [
                     _row('會議室', room_name),
                     _row('日期',   date_fmt),
-                    _row('時段',   f'{start_t} – {end_t}'),
+                    _row('時段',   f'{start_t} – {end_t}' if end_t else start_t),
                     _row('聯絡人', name),
                     _row('手機',   phone),
                     _row('Email',  email),
@@ -3631,13 +3703,52 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
             reply_line(rtok, [flex_input_date(sess.get('room_name', ''))])
             return True
 
-        booked = get_booked_slots(sess['room_id'], date_str)
-        _room_adv = int((Room.query.get(sess['room_id']) or Room()).advance_minutes or 0)
-        sess['step']  = 'select_slot'
-        sess['date']  = date_str
+        # 時段制：改為選擇早／午／晚等時段（可複選）
+        sess['step']   = 'select_blocks'
+        sess['date']   = date_str
+        sess['blocks'] = []
         _save_sess(lu, sess)
-        reply_line(rtok, [flex_select_slot(
-            sess['room_name'], date_str, booked, sess['room_id'], _room_adv)])
+        reply_line(rtok, [flex_select_blocks(Room.query.get(sess['room_id']), date_str, [])])
+        return True
+
+    # ── Step 3（時段制）：點選時段（可複選）──
+    if step == 'select_blocks':
+        room_obj = Room.query.get(sess['room_id'])
+        mb = _re.match(r'^選時段 (\S+)$', text)
+        if mb:
+            bid = mb.group(1)
+            cfg, avail, sel, _, _ = _line_block_state(room_obj, sess['date'], sess.get('blocks'))
+            if bid in avail:
+                if bid in sel:
+                    sel.remove(bid)
+                elif avail[bid]:
+                    sel.append(bid)
+            sess['blocks'] = sel
+            _save_sess(lu, sess)
+            reply_line(rtok, [flex_select_blocks(room_obj, sess['date'], sel)])
+            return True
+        if text == '確定時段':
+            cfg, avail, sel, price, labels = _line_block_state(room_obj, sess['date'], sess.get('blocks'))
+            gone = [x for x in sel if not avail.get(x)]
+            if not sel or gone:
+                sess['blocks'] = [x for x in sel if avail.get(x)]
+                _save_sess(lu, sess)
+                reply_line(rtok, [flex_not_found('部分時段剛被預約' if gone else '請先選擇時段', '請重新選擇'),
+                                  flex_select_blocks(room_obj, sess['date'], sess['blocks'])])
+                return True
+            bmap = {b['id']: b for b in cfg['blocks']}
+            segs = block_segments(cfg, sel)
+            sess['blocks']       = sel
+            sess['start_time']   = segs[0]['start']
+            sess['end_time']     = segs[-1]['end']
+            sess['blocks_text']  = '、'.join(f"{bmap[x]['name']} {bmap[x]['start']}–{bmap[x]['end']}" for x in sel)
+            sess['block_price']  = price
+            sess['block_labels'] = '＋'.join(labels)
+            sess['step'] = 'input_name'
+            _save_sess(lu, sess)
+            reply_line(rtok, [flex_input_name()])
+            return True
+        reply_line(rtok, [flex_select_blocks(room_obj, sess['date'], sess.get('blocks'))])
         return True
 
     # ── Step 3：選時段 ──
@@ -3762,6 +3873,9 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
         return True
 
     # ── Step 5：確認送出 ──
+    if step == 'confirm' and text == '確認送出預約' and sess.get('blocks'):
+        return _line_submit_block_booking(uid, rtok, lu, sess)
+
     if step == 'confirm' and text == '確認送出預約':
         # 最終衝突再確認（防止兩人同時搶同一時段）
         if not check_availability(sess['room_id'], sess['date'],
@@ -3837,6 +3951,71 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
         return True
 
     return False  # 不在流程中
+
+
+def _line_submit_block_booking(uid, rtok, lu, sess):
+    """LINE 時段制預約送出：重新檢查、計價（組合優惠＋VIP）後建立訂單。"""
+    room = Room.query.get(sess['room_id'])
+    with _get_booking_lock(room.id, sess['date']):
+        cfg, avail, sel, price, labels = _line_block_state(room, sess['date'], sess.get('blocks'))
+        if not sel or any(not avail.get(x) for x in sel):
+            _clear_sess(lu)
+            reply_line(rtok, [flex_not_found('很抱歉，所選時段剛被其他人預約', '請輸入「預約」重新選擇')])
+            return True
+        bmap = {b['id']: b for b in cfg['blocks']}
+        segs = [{'start': g['start'], 'end': g['end']} for g in block_segments(cfg, sel)]
+        dur = sum(_seg_range(g['start'], g['end'])[1] - _seg_range(g['start'], g['end'])[0] for g in segs) / 60
+        original = price
+        _cp_code, _cp_disc = '', 0
+        _vip_m = Member.query.filter_by(phone=sess['phone']).first() or \
+                 Member.query.filter_by(line_user_id=uid).first()
+        _vip_pct = (_vip_m.vip_discount or 0) if _vip_m else 0
+        if _vip_pct > 0:
+            _cp_disc = round(original * (1 - _vip_pct / 100))
+            price = max(0, price - _cp_disc)
+            _cp_code = f'VIP鼎極卡{_vip_pct}折'
+        booking = Booking(
+            booking_number  = generate_booking_number(),
+            room_id         = room.id,
+            customer_name   = sess['name'],
+            customer_phone  = sess['phone'],
+            customer_email  = sess.get('email', ''),
+            department      = '',
+            date            = sess['date'],
+            start_time      = segs[0]['start'],
+            end_time        = segs[-1]['end'],
+            segments        = json.dumps(segs, ensure_ascii=False),
+            duration        = dur,
+            total_price     = price,
+            original_price  = original,
+            coupon_code     = _cp_code,
+            discount_amount = _cp_disc,
+            attendees       = 1,
+            purpose         = 'LINE 預約',
+            note            = f"[時段] {'、'.join(bmap[x]['name'] for x in sel)}｜{'＋'.join(labels)}",
+            line_user_id    = uid,
+        )
+        db.session.add(booking)
+        lu.phone = sess['phone']
+        db.session.commit()
+    booking = Booking.query.get(booking.id)
+    member = Member.query.filter_by(phone=sess['phone']).first()
+    if member and not member.line_user_id:
+        member.line_user_id = uid
+        db.session.commit()
+    _clear_sess(lu)
+    try:
+        reply_line(rtok, [flex_booking_confirm(booking)])
+        for aid in admin_line_ids():
+            push_line(aid, [flex_admin_notify(booking)])
+        if booking.customer_email:
+            room_name = booking.room.name if booking.room else '空間'
+            send_email(booking.customer_email, f'【預約確認】{room_name} – {booking.date}',
+                       _booking_email_html(booking))
+        send_sms(booking.customer_phone, _booking_sms_body(booking))
+    except Exception as ne:
+        print(f'[LINE 預約通知錯誤] {ne}')
+    return True
 
 
 _line_ai_sessions = {}   # { line_user_id: [{'role':..., 'content':...}, ...] }
