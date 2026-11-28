@@ -2,3 +2,4 @@ logs/
 .offsite-remote
 venv/
 __pycache__/
+instance/.cron_token
