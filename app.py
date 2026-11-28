@@ -2358,13 +2358,21 @@ def pwa_sw():
 def pwa_offline():
     return send_from_directory('static', 'offline.html')
 
+def _redirect_to_main_admin():
+    """後台統一由新網域進入（V2_HOSTS 第一個），舊網域的 /admin、/dashboard 轉址過去。"""
+    if V2_HOSTS and not _is_v2_host() and (request.host or '').split(':')[0] not in ('127.0.0.1', 'localhost'):
+        qs = request.query_string.decode()
+        return redirect(f'https://{V2_HOSTS[0]}{request.path}' + (f'?{qs}' if qs else ''), 302)
+    return None
+
+
 @app.route('/admin')
 def admin_login_page():
-    return send_from_directory('static', 'admin_login.html')
+    return _redirect_to_main_admin() or send_from_directory('static', 'admin_login.html')
 
 @app.route('/dashboard')
 def dashboard():
-    return send_from_directory('static', 'admin_dashboard.html')
+    return _redirect_to_main_admin() or send_from_directory('static', 'admin_dashboard.html')
 
 @app.route('/reset-password')      
 def reset_password_page():
