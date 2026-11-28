@@ -58,12 +58,43 @@ import threading
 _booking_locks: dict = {}
 _booking_locks_lock = threading.Lock()
 
-def _get_booking_lock(room_id: int, date: str) -> threading.Lock:
+class _BookingGuard:
+    """同一空間＋日期的預約互斥鎖。
+    程序內用 threading.Lock；PostgreSQL 再加 pg_advisory_xact_lock，
+    讓多個 gunicorn worker 之間也互斥（交易 commit／rollback 時自動釋放）。"""
+    def __init__(self, tlock, key):
+        self.tlock, self.key = tlock, key
+
+    def acquire(self):
+        self.tlock.acquire()
+        try:
+            if db.engine.dialect.name == 'postgresql':
+                import zlib as _zlib
+                db.session.execute(db.text('SELECT pg_advisory_xact_lock(:k)'),
+                                   {'k': _zlib.crc32(self.key.encode())})
+        except Exception:
+            self.tlock.release()
+            raise
+        return True
+
+    def release(self):
+        self.tlock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+def _get_booking_lock(room_id: int, date: str) -> '_BookingGuard':
     key = f'{room_id}:{date}'
     with _booking_locks_lock:
         if key not in _booking_locks:
             _booking_locks[key] = threading.Lock()
-        return _booking_locks[key]
+        return _BookingGuard(_booking_locks[key], f'booking:{key}')
 
 # ── 速率限制（in-memory，重啟清空）──
 from collections import defaultdict
@@ -1704,7 +1735,14 @@ _MODULE_DEFAULT_ALL = {'support'}   # 非會員專屬功能，預設所有人可
 
 
 def member_module_modes():
-    """回傳 {區塊: 模式}。未設定時預設 'vip'；舊設定 member_area_public='1' 視為全部 'all'。"""
+    """回傳 {區塊: 模式}。未設定時預設 'vip'；舊設定 member_area_public='1' 視為全部 'all'。
+    同一個 request 內快取，避免列出大量會員時重複查詢。"""
+    try:
+        from flask import g as _g, has_request_context as _hrc
+        if _hrc() and getattr(_g, '_member_modes', None) is not None:
+            return dict(_g._member_modes)
+    except Exception:
+        _hrc = None
     import json as _json
     try:
         legacy_all = (SiteContent.get('member_area_public') or '0') == '1'
@@ -1717,7 +1755,14 @@ def member_module_modes():
         if legacy_all or k in _MODULE_DEFAULT_ALL:
             return 'all'
         return 'vip'
-    return {k: (raw.get(k) if raw.get(k) in _MODULE_MODES else _default(k)) for k in MEMBER_MODULES}
+    modes = {k: (raw.get(k) if raw.get(k) in _MODULE_MODES else _default(k)) for k in MEMBER_MODULES}
+    try:
+        from flask import g as _g, has_request_context as _hrc2
+        if _hrc2():
+            _g._member_modes = dict(modes)
+    except Exception:
+        pass
+    return modes
 
 
 def member_modules_for(m, modes=None):
@@ -1921,13 +1966,104 @@ def check_admin():
             return None
         session.clear()
         return jsonify({'error': 'Unauthorized'}), 401
-    # 也接受 X-Admin-Password header（上傳等無法夾帶 session 的情境）
-    pw = request.headers.get('X-Admin-Password')
-    if pw:
-        u = AdminUser.query.filter_by(username='admin').first()
-        if u and u.check_password(pw):
-            return None
+    # 只接受登入後的 session（不再接受以密碼放在 header 的舊驗證方式）
     return jsonify({'error': 'Unauthorized'}), 401
+
+
+# ── 防呆：共用驗證 ──
+import re as _re_v
+_TIME_RE  = _re_v.compile(r'^([01]\d|2[0-3]):[0-5]\d$')
+_DATE_RE  = _re_v.compile(r'^\d{4}-\d{2}-\d{2}$')
+_EMAIL_RE = _re_v.compile(r'^[^\s@]+@[^\s@]+\.[^\s@]{2,}$')
+_PHONE_RE = _re_v.compile(r'^\+?[0-9]{8,15}$')
+
+
+def _num(d, key, lo=None, hi=None, label=None, integer=False):
+    """檢查 d[key] 是否為範圍內的數字；回傳錯誤訊息或空字串（未提供則略過）。"""
+    if key not in d or d[key] in (None, ''):
+        return ''
+    try:
+        v = float(d[key])
+        if integer and v != int(v):
+            raise ValueError
+    except (TypeError, ValueError):
+        return f'「{label or key}」必須是{"整數" if integer else "數字"}'
+    if lo is not None and v < lo:
+        return f'「{label or key}」不可小於 {lo}'
+    if hi is not None and v > hi:
+        return f'「{label or key}」不可大於 {hi}'
+    return ''
+
+
+def _valid_date(v):
+    if not v or not _DATE_RE.match(str(v)):
+        return False
+    try:
+        datetime.strptime(v, '%Y-%m-%d'); return True
+    except ValueError:
+        return False
+
+
+def _validate_room(d):
+    for args in [('capacity', 1, 10000, '容納人數', True), ('capacity_min', 0, 10000, '最少人數', True),
+                 ('hourly_rate', 0, 1000000, '每小時費率', True), ('min_hours', 0, 24, '最低預約時數'),
+                 ('cleaning_buffer', 0, 480, '清潔緩衝時間', True), ('advance_minutes', 0, 60 * 24 * 60, '提前預約時間', True),
+                 ('sort_order', -10000, 10000, '排序', True)]:
+        e = _num(d, *args[:4], integer=(len(args) > 4 and args[4]))
+        if e: return e
+    try:
+        if d.get('capacity_min') and d.get('capacity') and int(d['capacity_min']) > int(d['capacity']):
+            return '最少人數不可大於最多人數'
+    except (TypeError, ValueError):
+        pass
+    if 'name' in d and not str(d.get('name') or '').strip():
+        return '請填寫會議室名稱'
+    if d.get('block_prices'):
+        try:
+            bp = json.loads(d['block_prices'])
+            for grp in ('blocks', 'combos'):
+                for k, v in (bp.get(grp) or {}).items():
+                    if float(v) < 0: return '時段價格不可為負數'
+        except Exception:
+            return '時段價格格式錯誤'
+    return ''
+
+
+def _validate_block_config(raw):
+    try:
+        cfg = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return '時段方案格式錯誤'
+    blocks = cfg.get('blocks') or []
+    if not blocks:
+        return '時段方案至少要有一個時段'
+    ids, names = set(), set()
+    for b in blocks:
+        nm = str(b.get('name') or '').strip()
+        if not nm: return '每個時段都需要名稱'
+        if nm in names: return f'時段名稱「{nm}」重複'
+        names.add(nm)
+        if not b.get('id') or b['id'] in ids: return '時段代號重複，請重新整理後再試'
+        ids.add(b['id'])
+        if not _TIME_RE.match(str(b.get('start', ''))) or not _TIME_RE.match(str(b.get('end', ''))):
+            return f'時段「{nm}」的時間格式錯誤'
+        if b['start'] == b['end']: return f'時段「{nm}」的開始與結束時間不可相同'
+        try:
+            if float(b.get('price', 0)) < 0: return f'時段「{nm}」的價格不可為負數'
+        except (TypeError, ValueError):
+            return f'時段「{nm}」的價格必須是數字'
+    rng = sorted((_seg_range(b['start'], b['end']), b['name']) for b in blocks)
+    for (r1, n1), (r2, n2) in zip(rng, rng[1:]):
+        if r2[0] < r1[1]: return f'時段「{n1}」與「{n2}」的時間重疊'
+    for c in cfg.get('combos') or []:
+        cb = c.get('blocks') or []
+        if len(cb) < 2: return '每個組合至少要包含 2 個時段'
+        if any(x not in ids for x in cb): return '組合中有已刪除的時段，請重新勾選'
+        try:
+            if float(c.get('price', 0)) < 0: return '組合價格不可為負數'
+        except (TypeError, ValueError):
+            return '組合價格必須是數字'
+    return ''
 
 
 def require_superadmin():
@@ -1944,21 +2080,12 @@ def require_superadmin():
 
 
 def get_current_admin():
-    if session.get('admin_user_id'):
+    if session.get('admin_user_id') is not None:
         uid = session['admin_user_id']
         if uid == 0:
             return AdminUser.query.filter_by(username='admin').first()
         return AdminUser.query.get(uid)
-    pw = request.headers.get('X-Admin-Password')
-    if pw:
-        ip = get_client_ip() or 'unknown'
-        if not _rate_check(f'admin_pw:{ip}', max_hits=10, window_sec=60):
-            return None
-        u = AdminUser.query.filter_by(username='admin').first()
-        if u and u.check_password(pw):
-            return u
     return None
-
 
 def get_client_ip():
     for h in ['X-Forwarded-For', 'X-Real-IP', 'CF-Connecting-IP']:
@@ -2703,6 +2830,10 @@ def create_booking():
         room = Room.query.get(data.get('room_id'))
         if not room:
             return jsonify({'error': '找不到此會議室'}), 404
+        if not _valid_date(data.get('date')):
+            return jsonify({'error': '請選擇正確的日期'}), 400
+        if data['date'] < (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d'):
+            return jsonify({'error': '不能預約過去的日期'}), 400
 
         def _m(t):
             h, mn = map(int, t.split(':'))
@@ -2810,10 +2941,20 @@ def create_booking():
                     adv_str = f'{adv} 分鐘'
                 return jsonify({'error': f'此會議室需提前 {adv_str} 預約，請選擇較晚的時段'}), 400
 
+        if not str(data.get('name') or '').strip():
+            return jsonify({'error': '請填寫姓名'}), 400
+        if len(str(data.get('name'))) > 50:
+            return jsonify({'error': '姓名過長'}), 400
         if not data.get('phone', '').strip():
             return jsonify({'error': '請填寫手機號碼'}), 400
+        if not _PHONE_RE.match(data['phone'].strip().replace('-', '').replace(' ', '')):
+            return jsonify({'error': '手機號碼格式不正確'}), 400
         if not data.get('email', '').strip():
             return jsonify({'error': '請填寫 Email，用於接收預約確認信'}), 400
+        if not _EMAIL_RE.match(data['email'].strip()):
+            return jsonify({'error': 'Email 格式不正確'}), 400
+        if not _valid_date(data.get('date')):
+            return jsonify({'error': '日期格式錯誤'}), 400
 
         if dur <= 0:
             return jsonify({'error': '預約時數必須大於 0'}), 400
@@ -3599,7 +3740,7 @@ def flex_confirm_booking(sess: dict) -> dict:
 # 預約對話流程主控制器
 # ─────────────────────────────────────────────
 
-_BOOKING_TIMEOUT_SECS = 120  # 2 分鐘無操作自動結束預約流程
+_BOOKING_TIMEOUT_SECS = 600  # 10 分鐘無操作自動結束預約流程
 
 def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
     """
@@ -3738,7 +3879,14 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
         if m8:
             date_str = f'{m8.group(1)}-{int(m8.group(2)):02d}-{int(m8.group(3)):02d}'
         elif m4:
-            year = datetime.now().year
+            # 未寫年份：以台灣今天判斷，若該日期今年已過則視為明年（12 月輸入 1/5 → 明年 1/5）
+            _tw_today = (datetime.now(timezone.utc) + timedelta(hours=8)).date()
+            try:
+                from datetime import date as _d0
+                _cand = _d0(_tw_today.year, int(m4.group(1)), int(m4.group(2)))
+                year = _tw_today.year + 1 if _cand < _tw_today else _tw_today.year
+            except ValueError:
+                year = _tw_today.year
             date_str = f'{year}-{int(m4.group(1)):02d}-{int(m4.group(2)):02d}'
         if not date_str:
             reply_line(rtok, [flex_input_date(sess.get('room_name', ''))])
@@ -3747,7 +3895,7 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
         try:
             from datetime import datetime as _dt, date as _date
             chosen = _dt.strptime(date_str, '%Y-%m-%d').date()
-            if chosen < _date.today():
+            if chosen < (datetime.now(timezone.utc) + timedelta(hours=8)).date():
                 reply_line(rtok, [flex_not_found('不能選擇過去的日期', '請重新輸入日期')])
                 return True
         except Exception:
@@ -4615,6 +4763,14 @@ def admin_login():
         except Exception as e:
             print(f'[login log error] {e}')
 
+    _since = (datetime.now(timezone.utc) + timedelta(hours=8)).replace(tzinfo=None) - timedelta(minutes=15)
+    _fails = AdminLoginLog.query.filter(
+        AdminLoginLog.success.is_(False), AdminLoginLog.login_at >= _since,
+        (AdminLoginLog.username == uname) | (AdminLoginLog.ip_address == ip)).count()
+    if _fails >= 5:
+        _log(False, '嘗試次數過多，暫時鎖定')
+        return jsonify({'error': '登入失敗次數過多，請 15 分鐘後再試'}), 429
+
     user = AdminUser.query.filter_by(username=uname).first()
     if user and user.is_active and user.check_password(pw):
         session['admin_user_id'] = user.id
@@ -4664,8 +4820,21 @@ def admin_floor_status():
     date_str = request.args.get('date') or tw_now().strftime('%Y-%m-%d')
     def _m(t):
         h, mn = map(int, t.split(':')); return h * 60 + mn
+    # 看板範圍：預設 08:00–22:00；時段制的時段更早或跨日時自動延伸（最多到隔日 02:00）
+    GS, GE = 480, 1320
+    try:
+        for _b in get_block_config().get('blocks', []):
+            _bs, _be = _seg_range(_b['start'], _b['end'])
+            GS, GE = min(GS, _bs), max(GE, min(_be, 26 * 60))
+    except Exception:
+        pass
+    GS -= GS % 30
+    N = (GE - GS + 29) // 30
     def _idx(t):
-        return (_m(t) - 480) // 30
+        return (_m(t) - GS) // 30
+    def _span(st, et):
+        a, b = _seg_range(st, et)
+        return range(max(0, (a - GS) // 30), min(N, -(-(b - GS) // 30)))
     rooms = Room.query.filter_by(is_active=True).order_by(Room.floor, Room.name).all()
     all_blocked = BlockedSlot.query.filter_by(date=date_str).all()
     result = []
@@ -4673,18 +4842,18 @@ def admin_floor_status():
         bookings = Booking.query.filter_by(
             room_id=r.id, date=date_str).filter(
             Booking.status.in_(['pending', 'confirmed', 'completed'])).all()
-        cells = [{'state': 'free', 'booking_id': None, 'blocked_id': None} for _ in range(28)]
+        cells = [{'state': 'free', 'booking_id': None, 'blocked_id': None} for _ in range(N)]
         # 非服務時段（後台 time_config；沒設定代表全天開放）
         periods = _get_open_periods(r, date_str)
         if periods:
-            for i in range(28):
-                s = 480 + i * 30
+            for i in range(N):
+                s = (GS + i * 30) % 1440
                 if not any(_m(p['start']) <= s and s + 30 <= _m(p['end']) for p in periods):
                     cells[i]['state'] = 'closed'
         # 封鎖時段（room_id 為空 = 全館）
         blocked = [bl for bl in all_blocked if bl.room_id in (None, r.id)]
         for bl in blocked:
-            for i in range(max(0, _idx(bl.start_time)), min(28, -(-(_m(bl.end_time) - 480) // 30))):
+            for i in _span(bl.start_time, bl.end_time):
                 cells[i].update(state='blocked', blocked_id=bl.id, booking_id=None)
         # 預約（展開多段時段，預約優先於封鎖顯示）
         bk_out = []
@@ -4696,7 +4865,7 @@ def admin_floor_status():
             if not segs:
                 segs = [{'start': b.start_time, 'end': b.end_time}]
             for seg in segs:
-                for i in range(max(0, _idx(seg['start'])), min(28, -(-(_m(seg['end']) - 480) // 30))):
+                for i in _span(seg['start'], seg['end']):
                     cells[i].update(state=b.status, booking_id=b.id, blocked_id=None)
             bk_out.append({
                 'id': b.id, 'number': b.booking_number, 'status': b.status,
@@ -4720,7 +4889,7 @@ def admin_floor_status():
                          'reason': bl.reason or '', 'all_rooms': bl.room_id is None}
                         for bl in blocked],
         })
-    return jsonify({'date': date_str, 'rooms': result})
+    return jsonify({'date': date_str, 'rooms': result, 'grid_start': GS, 'slot_count': N})
 
 
 @app.route('/admin/api/bookings', methods=['POST'])
@@ -4806,6 +4975,8 @@ def admin_add_room():
     d = request.get_json() or {}
     if not d.get('name') or not d.get('room_type'):
         return jsonify({'error': '請填寫會議室名稱與類型'}), 400
+    _e = _validate_room(d)
+    if _e: return jsonify({'error': _e}), 400
     amenities = d.get('amenities', [])
     if not isinstance(amenities, list):
         amenities = []
@@ -4836,6 +5007,8 @@ def admin_update_room(rid):
     if err: return err
     room = Room.query.get_or_404(rid)
     d = request.get_json() or {}
+    _e = _validate_room(d)
+    if _e: return jsonify({'error': _e}), 400
     try:
         for f in ['name','room_type','capacity','capacity_min','hourly_rate','min_hours','cleaning_buffer',
                   'advance_minutes','prevent_fragment','block_prices','description','floor','is_active','sort_order','time_config']:
@@ -5234,7 +5407,18 @@ def admin_get_site_content():
 def admin_update_site_content():
     err = check_admin()
     if err: return err
-    for k, v in request.get_json().items():
+    d = request.get_json() or {}
+    if not isinstance(d, dict):
+        return jsonify({'error': '資料格式錯誤'}), 400
+    if 'block_config' in d:
+        _e = _validate_block_config(d['block_config'])
+        if _e: return jsonify({'error': _e}), 400
+    if 'member_modules' in d:
+        try:
+            if not isinstance(json.loads(d['member_modules']), dict): raise ValueError
+        except Exception:
+            return jsonify({'error': '會員專區設定格式錯誤'}), 400
+    for k, v in d.items():
         SiteContent.set(k, v)
     return jsonify({'success': True})
 
@@ -5686,13 +5870,13 @@ with app.app_context():
             su.password_plain = ADMIN_PASSWORD
             db.session.add(su)
             db.session.commit()
-            print(f'[migrate] superadmin created, pw={ADMIN_PASSWORD}')
+            print('[migrate] superadmin created')
         elif not su.check_password(ADMIN_PASSWORD):
             # 環境變數 ADMIN_PASSWORD 已更新，同步 hash
             su.set_password(ADMIN_PASSWORD)
             su.password_plain = ADMIN_PASSWORD
             db.session.commit()
-            print(f'[migrate] superadmin password synced to ADMIN_PASSWORD={ADMIN_PASSWORD}')
+            print('[migrate] superadmin password synced to ADMIN_PASSWORD')
     except Exception as e:
         db.session.rollback()
         print(f'[migrate] superadmin error: {e}')
@@ -5707,7 +5891,15 @@ def admin_get_accounts():
     err = check_admin()
     if err: return err
     users = AdminUser.query.order_by(AdminUser.created_at).all()
-    return jsonify([u.to_dict() for u in users])
+    _me = get_current_admin()
+    _is_super = session.get('admin_user_id') == 0 or (_me and _me.role == 'superadmin')
+    out = []
+    for u in users:
+        d = u.to_dict()
+        if not _is_super:
+            d['password_plain'] = ''   # 明碼密碼僅超級管理員可見
+        out.append(d)
+    return jsonify(out)
 
 @app.route('/admin/api/accounts', methods=['POST'])
 def admin_create_account():
@@ -5771,6 +5963,8 @@ def admin_delete_account(uid):
     err = check_admin()
     if err: return err
     u = AdminUser.query.get_or_404(uid)
+    if session.get('admin_user_id') == u.id:
+        return jsonify({'error': '不能刪除目前登入的帳號'}), 400
     if u.role == 'superadmin' and AdminUser.query.filter_by(role='superadmin').count() <= 1:
         return jsonify({'error': '至少保留一個超級管理員'}), 400
     db.session.delete(u)
@@ -6360,11 +6554,22 @@ def member_login():
     account = d.get('account', '').strip().lower()
     pw      = d.get('password', '').strip()
 
+    # 防暴力破解：同 IP＋帳號 15 分鐘內失敗 5 次即暫時鎖定（各程序各自計算）
+    _fk = f'mlogin_fail:{get_client_ip()}:{account}'
+    _now = datetime.now(timezone.utc).timestamp()
+    with _rate_lock:
+        _rate_store[_fk] = [t for t in _rate_store[_fk] if _now - t < 900]
+        _too_many = len(_rate_store[_fk]) >= 5
+    if _too_many:
+        return jsonify({'error': '登入失敗次數過多，請 15 分鐘後再試'}), 429
+
     m = (Member.query.filter_by(email=account).first() or
          Member.query.filter_by(phone=account).first())
 
     # ① 先確認帳號存在 + 密碼正確
     if not m or not m.check_password(pw):
+        with _rate_lock:
+            _rate_store[_fk].append(_now)
         return jsonify({'error': '帳號或密碼錯誤'}), 401
 
     # ② 再檢查是否停用
@@ -6621,6 +6826,15 @@ def admin_delete_member(mid):
     err = check_admin()
     if err: return err
     m = Member.query.get_or_404(mid)
+    _conds = [c for c in [Booking.customer_phone == m.phone if m.phone else None,
+                          Booking.customer_email == m.email if m.email else None,
+                          Booking.line_user_id == m.line_user_id if m.line_user_id else None] if c is not None]
+    if _conds and request.args.get('force') != '1':
+        _today = (datetime.now(timezone.utc) + timedelta(hours=8)).strftime('%Y-%m-%d')
+        _n = Booking.query.filter(db.or_(*_conds), Booking.date >= _today,
+                                  Booking.status.in_(['pending', 'confirmed'])).count()
+        if _n:
+            return jsonify({'error': f'此會員還有 {_n} 筆尚未使用的預約，請先取消或完成這些預約再刪除', 'future_bookings': _n}), 400
     db.session.delete(m)
     db.session.commit()
     return jsonify({'success': True})
@@ -6667,6 +6881,13 @@ def admin_add_blocked_slot():
     slots_data = d.get('slots', [])
     if not slots_data:
         slots_data = [d]
+    for _s in slots_data:
+        if not _valid_date(_s.get('date')):
+            return jsonify({'error': '請選擇正確的日期'}), 400
+        if not _TIME_RE.match(str(_s.get('start_time', ''))) or not _TIME_RE.match(str(_s.get('end_time', ''))):
+            return jsonify({'error': '時間格式錯誤'}), 400
+        if _s['end_time'] <= _s['start_time']:
+            return jsonify({'error': '結束時間必須晚於開始時間'}), 400
     created = []
     for s in slots_data:
         bs = BlockedSlot(
@@ -6985,6 +7206,21 @@ def admin_create_coupon():
     code = d.get('code', '').strip().upper()
     if not code or not d.get('name'):
         return jsonify({'error': '請填寫優惠碼與名稱'}), 400
+    _c0 = None
+    _cd = {**({} if _c0 is None else {k: getattr(_c0, k) for k in ('discount_type', 'discount_value', 'start_date', 'end_date')}), **d}
+    for _a in [('discount_value', 0, None, '折扣'), ('min_spend', 0, None, '最低消費'), ('max_uses', 0, None, '使用次數上限')]:
+        _e = _num(_cd, *_a)
+        if _e: return jsonify({'error': _e}), 400
+    if 'discount_value' in d and float(d.get('discount_value') or 0) <= 0:
+        return jsonify({'error': '折扣必須大於 0'}), 400
+    if _cd.get('discount_type') == 'percent' and float(_cd.get('discount_value') or 0) > 100:
+        return jsonify({'error': '百分比折扣不可超過 100'}), 400
+    for _k in ('start_date', 'end_date'):
+        if _cd.get(_k) and not _valid_date(_cd[_k]):
+            return jsonify({'error': '日期格式錯誤'}), 400
+    if _cd.get('start_date') and _cd.get('end_date') and _cd['end_date'] < _cd['start_date']:
+        return jsonify({'error': '結束日期不可早於開始日期'}), 400
+
     if Coupon.query.filter_by(code=code).first():
         return jsonify({'error': '優惠碼已存在'}), 400
     c = Coupon(
@@ -7013,6 +7249,20 @@ def admin_update_coupon(cid):
     if err: return err
     c = Coupon.query.get_or_404(cid)
     d = request.get_json() or {}
+    _c0 = c
+    _cd = {**({} if _c0 is None else {k: getattr(_c0, k) for k in ('discount_type', 'discount_value', 'start_date', 'end_date')}), **d}
+    for _a in [('discount_value', 0, None, '折扣'), ('min_spend', 0, None, '最低消費'), ('max_uses', 0, None, '使用次數上限')]:
+        _e = _num(_cd, *_a)
+        if _e: return jsonify({'error': _e}), 400
+    if 'discount_value' in d and float(d.get('discount_value') or 0) <= 0:
+        return jsonify({'error': '折扣必須大於 0'}), 400
+    if _cd.get('discount_type') == 'percent' and float(_cd.get('discount_value') or 0) > 100:
+        return jsonify({'error': '百分比折扣不可超過 100'}), 400
+    for _k in ('start_date', 'end_date'):
+        if _cd.get(_k) and not _valid_date(_cd[_k]):
+            return jsonify({'error': '日期格式錯誤'}), 400
+    if _cd.get('start_date') and _cd.get('end_date') and _cd['end_date'] < _cd['start_date']:
+        return jsonify({'error': '結束日期不可早於開始日期'}), 400
     for f in ['name','description','discount_type','discount_value','min_spend','max_uses','start_date','end_date','is_active','min_tier','first_booking_only','room_ids','valid_time_from','valid_time_to']:
         if f in d: setattr(c, f, d[f])
     db.session.commit()
@@ -7050,7 +7300,13 @@ def admin_adjust_points(mid):
     if err: return err
     m = Member.query.get_or_404(mid)
     d = request.get_json() or {}
+    _e = _num(d, 'points', -1000000, 1000000, '點數', integer=True)
+    if _e: return jsonify({'error': _e}), 400
     pts = int(d.get('points', 0))
+    if pts == 0:
+        return jsonify({'error': '點數不可為 0'}), 400
+    if pts < 0 and (m.points or 0) + pts < 0:
+        return jsonify({'error': f'此會員目前只有 {m.points or 0} 點，無法扣除 {-pts} 點'}), 400
     desc = d.get('description', '後台調整')
     if pts == 0: return jsonify({'error': '點數不可為 0'}), 400
     m.points = max(0, (m.points or 0) + pts)
@@ -7605,6 +7861,11 @@ def admin_upload_redemption_image():
     if not url:
         return jsonify({'error': uerr}), 400
     return jsonify({'url': url})
+
+
+# gunicorn --preload：遷移在主程序跑一次，fork 前釋放連線池，避免 worker 共用連線
+with app.app_context():
+    db.engine.dispose()
 
 
 if __name__ == '__main__':

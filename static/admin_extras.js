@@ -455,6 +455,50 @@ function addToolbarButtons() {
   }
 }
 
+// ══════════════════════════════════════════════
+// 5. 防呆
+// ══════════════════════════════════════════════
+// (a) 送出資料時暫時停用按鈕，避免連點造成重複新增
+(function guardDoubleSubmit() {
+  const _fetch = window.fetch.bind(window);
+  window.fetch = function (url, opt) {
+    const method = ((opt && opt.method) || 'GET').toUpperCase();
+    const btn = document.activeElement && document.activeElement.tagName === 'BUTTON' ? document.activeElement : null;
+    if (method === 'GET' || !btn || btn.dataset.busy) return _fetch(url, opt);
+    btn.dataset.busy = '1'; btn.disabled = true; btn.style.opacity = '.6';
+    const done = () => { delete btn.dataset.busy; btn.disabled = false; btn.style.opacity = ''; };
+    return _fetch(url, opt).then(r => { done(); if (r.ok) _markSaved(); return r; }, e => { done(); throw e; });
+  };
+})();
+
+// (b) 設定頁有未儲存的變更時，離開前提醒
+const _SETTINGS_PAGES = ['content', 'tier', 'linecontent', 'payment', 'formfields', 'members', 'scan', 'rooms'];
+let _dirty = false;
+function _markSaved() { _dirty = false; }
+document.addEventListener('input', e => {
+  const pg = e.target.closest && e.target.closest('.page');
+  if (pg && _SETTINGS_PAGES.includes(pg.id.replace('page-', '')) && !e.target.closest('.lt-bar') && e.target.type !== 'search'
+      && !/search|fil-|filter/i.test(e.target.id || '')) _dirty = true;
+}, true);
+window.addEventListener('beforeunload', e => { if (_dirty) { e.preventDefault(); e.returnValue = ''; } });
+(function guardPageSwitch() {
+  if (typeof showPage !== 'function') return;
+  const _sp = showPage;
+  window.showPage = function (id, el) {
+    if (_dirty && !confirm('這一頁有尚未儲存的變更，確定要離開嗎？')) return;
+    _dirty = false;
+    return _sp(id, el);
+  };
+})();
+
+// (c) 數字欄位不可輸入負數；日期欄位提醒過去日期
+document.addEventListener('change', e => {
+  const t = e.target;
+  if (t.type === 'number' && t.value !== '' && Number(t.value) < 0 && !t.closest('#page-points')) {
+    toast('此欄位不可為負數', 'error'); t.value = 0;
+  }
+}, true);
+
 function adminExtrasInit() {
   injectHelp();
   setupListTools();

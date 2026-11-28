@@ -2806,7 +2806,8 @@ function logout() {
 
 // ── DASHBOARD ──
 // ── 樓層時段看板（可點選編輯）──
-const SLOT_COUNT = 28;              // 08:00–22:00，每格 30 分鐘
+let SLOT_COUNT = 28;                // 看板格數（每格 30 分鐘），依後端 slot_count 更新
+let GRID_START = 480;               // 看板起始分鐘（預設 08:00），依後端 grid_start 更新
 const FB_STATUS = {
   free:      { label: '空閒' },
   pending:   { label: '待審核' },
@@ -2823,7 +2824,7 @@ function escH(s) {
 function localDate(d = new Date()) {
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
-function slotTime(i) { const m = 480 + i * 30; return `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`; }
+function slotTime(i) { const m = (GRID_START + i * 30) % 1440; return `${String(Math.floor(m/60)).padStart(2,'0')}:${String(m%60).padStart(2,'0')}`; }
 function timeToMin(t) { const [h, m] = t.split(':').map(Number); return h * 60 + m; }
 
 function initFloorDate() {
@@ -2843,7 +2844,7 @@ function _nowSlotFor(date) {
   if (date < today) return 99;
   if (date > today) return -1;
   const now = new Date();
-  return Math.floor((now.getHours() * 60 + now.getMinutes() - 480) / 30);
+  return Math.floor((now.getHours() * 60 + now.getMinutes() - GRID_START) / 30);
 }
 
 async function loadFloorStatus(silent = false) {
@@ -2857,9 +2858,10 @@ async function loadFloorStatus(silent = false) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || res.status);
     _floorData = data;
+    if (data.slot_count) { SLOT_COUNT = data.slot_count; GRID_START = data.grid_start; }
     if (!data.rooms || !data.rooms.length) { board.innerHTML = '<div style="text-align:center;padding:20px;color:var(--ink-60);">無會議室資料</div>'; return; }
     const nowSlot = _nowSlotFor(date);
-    let html = `<div class="time-axis">${Array.from({length: SLOT_COUNT}, (_, i) => `<div class="time-tick">${i % 2 === 0 ? (8 + i/2) + ':00' : ''}</div>`).join('')}</div>`;
+    let html = `<div class="time-axis">${Array.from({length: SLOT_COUNT}, (_, i) => { const m = GRID_START + i * 30; return `<div class="time-tick">${m % 60 === 0 ? (m >= 1440 ? '次' : '') + ((m / 60) % 24) + ':00' : ''}</div>`; }).join('')}</div>`;
     const floors = {};
     data.rooms.forEach(r => { (floors[r.floor] = floors[r.floor] || []).push(r); });
     Object.keys(floors).sort((a, b) => (parseInt(a)||0) - (parseInt(b)||0)).forEach(floor => {
@@ -6699,6 +6701,6 @@ window.addEventListener('beforeinstallprompt', e => { e.preventDefault(); _pwaPr
 window.addEventListener('appinstalled', () => { document.getElementById('pwaInstallBtn').style.display = 'none'; toast('已安裝到桌面'); });
 async function pwaInstall() { if (!_pwaPrompt) return; _pwaPrompt.prompt(); await _pwaPrompt.userChoice; _pwaPrompt = null; document.getElementById('pwaInstallBtn').style.display = 'none'; }
 </script>
-<script src="/static/admin_extras.js?v=20261128b"></script>
+<script src="/static/admin_extras.js?v=20261128c"></script>
 </body>
 </html>
