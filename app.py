@@ -5132,6 +5132,24 @@ def admin_toggle_line_admin(uid):
     db.session.commit()
     return jsonify(lu.to_dict())
 
+@app.route('/admin/api/line-users/<uid>', methods=['PATCH'])
+def admin_update_line_user(uid):
+    """編輯 LINE 用戶（顯示名稱、綁定手機）"""
+    err = check_admin()
+    if err: return err
+    lu = LineUser.query.filter_by(line_user_id=uid).first_or_404()
+    d = request.get_json() or {}
+    if 'display_name' in d:
+        lu.display_name = (d.get('display_name') or '').strip()[:100]
+    if 'phone' in d:
+        ph = (d.get('phone') or '').strip().replace('-', '').replace(' ', '')
+        if ph and (not ph.isdigit() or len(ph) < 8):
+            return jsonify({'error': '手機號碼格式不正確'}), 400
+        lu.phone = ph or None
+    db.session.commit()
+    return jsonify({'success': True, 'user': lu.to_dict()})
+
+
 @app.route('/admin/api/line-users/<uid>', methods=['DELETE'])
 def admin_delete_line_user(uid):
     err = check_admin()
@@ -6001,6 +6019,18 @@ def admin_chat_toggle_mode(sid):
     return jsonify({'success': True, 'is_human_mode': s.is_human_mode})
 
 
+@app.route('/admin/api/chat/sessions/<int:sid>', methods=['DELETE'])
+def admin_delete_chat_session(sid):
+    """刪除客服對話（含所有訊息）"""
+    err = check_admin()
+    if err: return err
+    cs = ChatSession.query.get_or_404(sid)
+    ChatMessage.query.filter_by(session_id=cs.id).delete()
+    db.session.delete(cs)
+    db.session.commit()
+    return jsonify({'success': True})
+
+
 @app.route('/admin/api/chat/sessions/<int:sid>/resolve', methods=['POST'])
 def admin_chat_resolve(sid):
     err = check_admin()
@@ -6481,6 +6511,35 @@ def admin_update_member(mid):
     return jsonify({'success': True, 'member': m.to_dict()})
 
 
+@app.route('/admin/api/members', methods=['POST'])
+def admin_create_member():
+    """後台新增會員（後台建立者視為已驗證）"""
+    err = check_admin()
+    if err: return err
+    d = request.get_json() or {}
+    name  = (d.get('name') or '').strip()[:50]
+    email = (d.get('email') or '').strip().lower()[:100] or None
+    phone = (d.get('phone') or '').strip().replace('-', '').replace(' ', '')[:20] or None
+    pw    = (d.get('password') or '').strip()
+    if not name:
+        return jsonify({'error': '請填寫姓名'}), 400
+    if not email and not phone:
+        return jsonify({'error': 'Email 與手機至少填一項'}), 400
+    if email and Member.query.filter_by(email=email).first():
+        return jsonify({'error': '此 Email 已被其他會員使用'}), 400
+    if phone and Member.query.filter_by(phone=phone).first():
+        return jsonify({'error': '此手機號碼已被其他會員使用'}), 400
+    if pw and len(pw) < 6:
+        return jsonify({'error': '密碼至少 6 碼'}), 400
+    m = Member(name=name, email=email, phone=phone,
+               is_verified_email=True if email else None, is_verified_phone=bool(phone))
+    if pw:
+        m.set_password(pw)
+    db.session.add(m)
+    db.session.commit()
+    return jsonify({'success': True, 'member': m.to_dict()}), 201
+
+
 @app.route('/admin/api/members/<int:mid>', methods=['DELETE'])
 def admin_delete_member(mid):
     err = check_admin()
@@ -6545,6 +6604,30 @@ def admin_add_blocked_slot():
         created.append(bs)
     db.session.commit()
     return jsonify({'success': True, 'count': len(created)}), 201
+
+@app.route('/admin/api/blocked-slots/<int:bid>', methods=['PUT'])
+def admin_update_blocked_slot(bid):
+    """編輯封鎖時段（日期、時間、空間、原因）"""
+    err = check_admin()
+    if err: return err
+    bs = BlockedSlot.query.get_or_404(bid)
+    d = request.get_json() or {}
+    import re as _re
+    date_s = (d.get('date') or bs.date).strip()
+    st = (d.get('start_time') or bs.start_time).strip()
+    et = (d.get('end_time') or bs.end_time).strip()
+    if not _re.match(r'^\d{4}-\d{2}-\d{2}$', date_s) or not _re.match(r'^\d{2}:\d{2}$', st) or not _re.match(r'^\d{2}:\d{2}$', et):
+        return jsonify({'error': '日期或時間格式錯誤'}), 400
+    if et <= st:
+        return jsonify({'error': '結束時間必須晚於開始時間'}), 400
+    bs.date, bs.start_time, bs.end_time = date_s, st, et
+    if 'room_id' in d:
+        bs.room_id = int(d['room_id']) if d.get('room_id') else None
+    if 'reason' in d:
+        bs.reason = (d.get('reason') or '').strip()[:200]
+    db.session.commit()
+    return jsonify({'success': True, 'slot': bs.to_dict()})
+
 
 @app.route('/admin/api/blocked-slots/<int:bid>', methods=['DELETE'])
 def admin_delete_blocked_slot(bid):
