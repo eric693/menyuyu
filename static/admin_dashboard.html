@@ -1137,6 +1137,25 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
                 <div class="cs-field"><label class="cs-label">無開放 標籤</label><input class="finput" type="text" id="c-label_blocked" placeholder="無開放"></div>
               </div>
             </div>
+
+            <!-- 預約提示訊息 -->
+            <div class="content-section" style="grid-column:1/-1;">
+              <div class="cs-head">預約提示訊息</div>
+              <div class="cs-body">
+                <p style="font-size:12px;color:var(--ink-60);margin-bottom:14px;line-height:1.7;">
+                  可自訂預約時跳出的提示文字，留空則使用預設文字。大括號內為自動帶入的變數：
+                  <code>{start}</code> 開始時間、<code>{end}</code> 結束時間、<code>{duration}</code> 所選時長、<code>{min}</code> 最少時數、<code>{selected}</code> 共選時長、<code>{advance}</code> 需提前時間、<code>{earliest}</code> 最早可預約時間。
+                </p>
+                <div class="cs-field"><label class="cs-label">未達最少時數：送出時彈窗</label>
+                  <textarea class="finput" id="c-msg_min_hours_alert" rows="5" style="resize:vertical;" placeholder="預約失敗&#10;&#10;時段 {start}–{end} 只有 {duration}，&#10;此會議室每段最少需預約 {min} 小時。&#10;&#10;請重新選擇時段。"></textarea></div>
+                <div class="cs-field"><label class="cs-label">未達最少時數：選取時段下方提示</label>
+                  <textarea class="finput" id="c-msg_min_hours_warn" rows="2" style="resize:vertical;" placeholder="⚠ 時段 {start}–{end} 只有 {duration}，此會議室每段最少需預約 {min} 小時，送出時將被擋回。"></textarea></div>
+                <div class="cs-field"><label class="cs-label">未達最少時數：系統回覆（後端檢查）</label>
+                  <textarea class="finput" id="c-msg_min_hours_server" rows="2" style="resize:vertical;" placeholder="此會議室最少需預約 {min} 小時，目前共選 {selected}"></textarea></div>
+                <div class="cs-field"><label class="cs-label">未達提前預約時間：彈窗</label>
+                  <textarea class="finput" id="c-msg_advance_alert" rows="3" style="resize:vertical;" placeholder="此會議室需提前 {advance} 預約。&#10;最早可預約時段：{earliest}（台灣時間）"></textarea></div>
+              </div>
+            </div>
           </div>
           <div style="margin-top:20px;text-align:right;"><button class="btn btn-primary" onclick="saveContent()" style="padding:12px 28px;font-size:15px;">儲存所有變更</button></div>
           <div style="margin-top:28px;padding:20px;background:var(--paper);border-radius:8px;border:1px solid var(--border);">
@@ -1962,7 +1981,7 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
           <button class="btn btn-primary btn-sm" onclick="saveMemberProfileFields()">儲存設定</button>
         </div>
         <div class="card-body">
-          <p style="font-size:13px;color:var(--ink-60);margin-bottom:16px;">控制前台「會員資料」頁面各欄位的顯示／隱藏，以及自訂欄位標籤名稱。</p>
+          <p style="font-size:13px;color:var(--ink-60);margin-bottom:16px;">控制前台「會員資料」頁面各欄位的顯示／隱藏，以及自訂欄位標籤名稱。所有欄位皆可隱藏（只影響會員資料頁，不影響註冊與預約表單；隱藏的欄位原有資料會保留）。</p>
           <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px;" id="member-profile-fields-grid">
             <!-- rendered by JS -->
           </div>
@@ -3526,7 +3545,7 @@ async function loadContent() {
   try {
     const res = await fetch('/admin/api/site-content', { headers: H });
     const data = await res.json();
-    const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5','label_booked','label_cleaning','label_blocked'];
+    const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5','label_booked','label_cleaning','label_blocked','msg_min_hours_alert','msg_min_hours_warn','msg_min_hours_server','msg_advance_alert'];
     keys.forEach(k => { const el = document.getElementById(`c-${k}`); if (el && data[k] !== undefined) el.value = data[k]; });
     // 載入 toggle 開關
     setSwitchState('c-show_chat_widget', data.show_chat_widget !== '0');
@@ -3551,7 +3570,7 @@ async function loadContent() {
 
 async function saveContent() {
   if (!_contentLoaded) { toast('設定尚未載入完成，請稍候再儲存', 'error'); return; }
-  const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5'];
+  const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5','label_booked','label_cleaning','label_blocked','msg_min_hours_alert','msg_min_hours_warn','msg_min_hours_server','msg_advance_alert'];
   const payload = {};
   keys.forEach(k => { const el = document.getElementById(`c-${k}`); if (el) payload[k] = el.value.trim(); });
   // 儲存 toggle 開關
@@ -5384,12 +5403,12 @@ function clearMemberFilters() {
 
 // ── 會員資料欄位設定 ──
 const _PROFILE_FIELDS = [
-  { key: 'name',        label: '姓名',     required: true },
+  { key: 'name',        label: '姓名' },
   { key: 'birthday',   label: '生日' },
   { key: 'id_number',  label: '證件號碼' },
   { key: 'gender',     label: '性別' },
-  { key: 'email',      label: 'Email',    fixed: true },
-  { key: 'phone',      label: '行動電話',  fixed: true },
+  { key: 'email',      label: 'Email' },
+  { key: 'phone',      label: '行動電話' },
   { key: 'home_phone', label: '室內電話' },
   { key: 'residence',  label: '居住地' },
   { key: 'address',    label: '聯絡地址' },

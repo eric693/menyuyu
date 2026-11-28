@@ -2283,9 +2283,15 @@ def get_site_content():
             'notice_1', 'notice_2', 'notice_3', 'notice_4', 'notice_5', 'logo_url',
             'reg_show_email', 'reg_show_phone', 'show_chat_widget', 'member_area_public',
             'points_per_amount', 'barcode_instructions',
-            'label_booked', 'label_cleaning', 'label_blocked']
+            'label_booked', 'label_cleaning', 'label_blocked',
+            'msg_min_hours_alert', 'msg_min_hours_warn', 'msg_min_hours_server', 'msg_advance_alert']
 
     data = {k: SiteContent.get(k) for k in keys}
+    # 會員資料欄位顯示 / 標籤設定（後台「會員管理 → 會員資料欄位顯示設定」）
+    for _pk in ['name', 'birthday', 'id_number', 'gender', 'email', 'phone',
+                'home_phone', 'residence', 'address', 'invite_code']:
+        data[f'pff_show_{_pk}']  = SiteContent.get(f'pff_show_{_pk}')
+        data[f'pff_label_{_pk}'] = SiteContent.get(f'pff_label_{_pk}')
     # 預設隱藏聊天視窗（後台可開啟）
     if data.get('show_chat_widget') is None:
         data['show_chat_widget'] = '0'
@@ -2432,7 +2438,11 @@ def create_booking():
                                 for s in segments)
                 if not fills_gap:
                     min_disp = int(min_h) if min_h == int(min_h) else min_h
-                    return jsonify({'error': f'此會議室最少需預約 {min_disp} 小時，目前共選 {round(total_hours*60)} 分鐘'}), 400
+                    _sel_min = round(total_hours * 60)
+                    _sel_str = (f'{_sel_min // 60} 小時' + (f' {_sel_min % 60} 分鐘' if _sel_min % 60 else '')) if _sel_min >= 60 else f'{_sel_min} 分鐘'
+                    _tpl = SiteContent.get('msg_min_hours_server') or '此會議室最少需預約 {min} 小時，目前共選 {selected}'
+                    _msg = _tpl.replace('{min}', str(min_disp)).replace('{selected}', _sel_str)
+                    return jsonify({'error': _msg}), 400
 
             start_time    = segments[0]['start']
             end_time      = segments[-1]['end']

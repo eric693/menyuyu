@@ -2813,7 +2813,7 @@ body:not(.ma-on) .footer-cols { grid-template-columns: repeat(auto-fit, minmax(1
         <div class="pf-label" id="pfl-name">姓名</div>
         <input class="pf-input" type="text" id="pf-name" placeholder="請輸入姓名">
       </div>
-      <div class="pf-field">
+      <div class="pf-field m-card">
         <div class="pf-label">會員卡號</div>
         <input class="pf-input" type="text" id="pf-member-number" disabled>
       </div>
@@ -3601,6 +3601,18 @@ function isConflict(s, e) {
 }
 
 // ── Load site content ──
+// ── 預約提示訊息（後台「內容編輯 → 預約提示訊息」可修改，支援 {變數}）──
+const _MSG_DEFAULTS = {
+  msg_min_hours_alert: '預約失敗\n\n時段 {start}–{end} 只有 {duration}，\n此會議室每段最少需預約 {min} 小時。\n\n請重新選擇時段。',
+  msg_min_hours_warn:  '⚠ 時段 {start}–{end} 只有 {duration}，此會議室每段最少需預約 {min} 小時，送出時將被擋回。',
+  msg_advance_alert:   '此會議室需提前 {advance} 預約。\n最早可預約時段：{earliest}（台灣時間）',
+};
+let _msgTpl = {};
+function fmtMsg(key, vars) {
+  const tpl = _msgTpl[key] || _MSG_DEFAULTS[key] || '';
+  return tpl.replace(/\{(\w+)\}/g, (m, k) => (vars && vars[k] !== undefined) ? vars[k] : m);
+}
+
 async function loadContent() {
   try {
     const res = await fetch(`${API}/api/site-content`);
@@ -3608,6 +3620,7 @@ async function loadContent() {
     // 會員專區各區塊顯示設定（先套用，避免後續程式錯誤影響）
     try { _memberModuleModes = JSON.parse(c.member_modules || '{}'); } catch { _memberModuleModes = {}; }
     applyMemberAreaMode();
+    Object.keys(_MSG_DEFAULTS).forEach(k => { if (c[k]) _msgTpl[k] = c[k]; });
     // helper: set text, hide element when empty
     function sc(id, val, hideWhenEmpty) {
       const el = document.getElementById(id);
@@ -4350,9 +4363,8 @@ function showSelectionBar() {
     const shortStr = shortMin >= 60
       ? Math.floor(shortMin/60) + ' 小時' + (shortMin%60 ? ' ' + shortMin%60 + ' 分鐘' : '')
       : shortMin + ' 分鐘';
-    document.getElementById('conflictText').textContent =
-      `⚠ 時段 ${shortSeg.start}–${shortSeg.end} 只有 ${shortStr}，` +
-      `此會議室每段最少需預約 ${minH} 小時，送出時將被擋回。`;
+    document.getElementById('conflictText').textContent = fmtMsg('msg_min_hours_warn',
+      { start: shortSeg.start, end: shortSeg.end, duration: shortStr, min: minH });
     conflictEl.style.background = '#fffbe6';
     conflictEl.style.borderColor = '#f0c040';
     conflictEl.style.color = '#7a5c00';
@@ -4547,7 +4559,7 @@ async function submitBooking() {
       const _h = Math.floor(_advMin / 60), _m2 = _advMin % 60;
       const _advStr = _h > 0 && _m2 === 0 ? `${_h} 小時` : _h > 0 ? `${_h} 小時 ${_m2} 分鐘` : `${_m2} 分鐘`;
       const _cutoffDisp = new Date(_cutoffTwMs).toISOString().slice(0,16).replace('T',' ');
-      alert(`此會議室需提前 ${_advStr} 預約。\n最早可預約時段：${_cutoffDisp}（台灣時間）`);
+      alert(fmtMsg('msg_advance_alert', { advance: _advStr, earliest: _cutoffDisp }));
       return;
     }
   }
@@ -4565,12 +4577,8 @@ async function submitBooking() {
           ? Math.floor(segDurMin/60) + ' 小時' + (segDurMin%60 ? ' ' + segDurMin%60 + ' 分鐘' : '')
           : segDurMin + ' 分鐘';
         const minDisp = minH === Math.floor(minH) ? minH : minH;
-        alert(
-          `預約失敗\n\n` +
-          `時段 ${seg.start}–${seg.end} 只有 ${shortStr}，\n` +
-          `此會議室每段最少需預約 ${minDisp} 小時。\n\n` +
-          `請重新選擇時段。`
-        );
+        alert(fmtMsg('msg_min_hours_alert',
+          { start: seg.start, end: seg.end, duration: shortStr, min: minDisp }));
         return; // 阻止送出
       }
     }
@@ -5343,7 +5351,7 @@ async function openMemberProfile() {
   // Load field config if not yet loaded
   if (!_profileFieldCfgFrontend) {
     try {
-      const res = await fetch('/admin/api/site-content');
+      const res = await fetch(`${API}/api/site-content`);
       if (res.ok) {
         const data = await res.json();
         _profileFieldCfgFrontend = data;
@@ -5358,17 +5366,21 @@ async function openMemberProfile() {
 }
 
 function _applyProfileFieldConfig(cfg) {
-  const fields = ['birthday','id_number','gender','home_phone','residence','address','invite_code'];
+  const fields = ['name','birthday','id_number','gender','email','phone','home_phone','residence','address','invite_code'];
   fields.forEach(key => {
     const wrapper = document.getElementById('pff-' + key);
     if (wrapper) wrapper.style.display = cfg[`pff_show_${key}`] === '0' ? 'none' : '';
     const labelEl = document.getElementById('pfl-' + key);
     if (labelEl && cfg[`pff_label_${key}`]) labelEl.textContent = cfg[`pff_label_${key}`];
   });
-  // Also update name and email labels
-  ['name','email','phone'].forEach(key => {
-    const labelEl = document.getElementById('pfl-' + key);
-    if (labelEl && cfg[`pff_label_${key}`]) labelEl.textContent = cfg[`pff_label_${key}`];
+  // 整個分區的欄位都隱藏時，連分區標題一起隱藏
+  document.querySelectorAll('#ptab-pane-info .pf-section-title').forEach(t => {
+    let el = t.nextElementSibling, anyShown = false;
+    while (el && !el.classList.contains('pf-section-title')) {
+      if (el.classList.contains('pf-field') && el.style.display !== 'none' && getComputedStyle(el).display !== 'none') anyShown = true;
+      el = el.nextElementSibling;
+    }
+    t.style.display = anyShown ? '' : 'none';
   });
 }
 
