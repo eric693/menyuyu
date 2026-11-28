@@ -41,7 +41,10 @@ app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024  # 16MB
 
 UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), 'static', 'uploads')
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
-ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
+ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'heif'}
+_MIME_EXT = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/gif': 'gif',
+             'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heif'}
+CLOUDINARY_FOLDER = os.environ.get('CLOUDINARY_FOLDER', 'menyuyu')
 
 CORS(app)
 db = SQLAlchemy(app)
@@ -2000,8 +2003,43 @@ def generate_booking_number():
     return f'MR{today}{str(count + 1).zfill(4)}'
 
 
+def _upload_ext(f):
+    """由檔名或 MIME 判斷副檔名；不支援回傳空字串。"""
+    fn = (getattr(f, 'filename', '') or '').lower()
+    if '.' in fn and fn.rsplit('.', 1)[1] in ALLOWED_EXTENSIONS:
+        return 'jpg' if fn.rsplit('.', 1)[1] == 'jpeg' else fn.rsplit('.', 1)[1]
+    return _MIME_EXT.get((getattr(f, 'mimetype', '') or '').lower(), '')
+
+
 def allowed_file(fn):
     return '.' in fn and fn.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+
+def store_upload(f, prefix=''):
+    """儲存上傳圖片：優先 Cloudinary（HEIC 轉 JPG），失敗則存本機 static/uploads。
+    回傳 (url, 錯誤訊息)。"""
+    if not f or not getattr(f, 'filename', None) and not getattr(f, 'mimetype', None):
+        return '', '未選擇檔案'
+    ext = _upload_ext(f)
+    if not ext:
+        return '', '不支援的檔案格式（支援 JPG、PNG、GIF、WEBP、HEIC）'
+    if USE_CLOUDINARY:
+        url = _upload_to_cloudinary(f, to_jpg=ext in ('heic', 'heif'))
+        if url:
+            return url, ''
+        print('[upload] Cloudinary 失敗，改存本機')
+    if ext in ('heic', 'heif'):
+        return '', 'HEIC 照片目前無法處理，請改用 JPG 或 PNG'
+    try:
+        if hasattr(f, 'stream') and hasattr(f.stream, 'seek'):
+            f.stream.seek(0)
+        os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+        filename = f'{prefix}{uuid.uuid4().hex}.{ext}'
+        f.save(os.path.join(UPLOAD_FOLDER, filename))
+        return f'/static/uploads/{filename}', ''
+    except Exception as e:
+        print(f'[upload] 本機儲存失敗：{e}')
+        return '', '檔案儲存失敗，請稍後再試'
 
 
 def _parse_booking_segments(b):
@@ -4848,21 +4886,12 @@ def admin_add_room_photo(rid):
     if 'photo' not in request.files:
         return jsonify({'error': '未選擇檔案'}), 400
     f = request.files['photo']
-    if f.filename == '' or not allowed_file(f.filename):
-        return jsonify({'error': '不支援的檔案格式'}), 400
-    # 上傳
-    if USE_CLOUDINARY:
-        url = _upload_to_cloudinary(f)
-        if not url:
-            return jsonify({'error': 'Cloudinary 上傳失敗'}), 500
-    else:
-        ext = f.filename.rsplit('.', 1)[1].lower()
-        filename = f'{uuid.uuid4().hex}.{ext}'
-        f.save(os.path.join(UPLOAD_FOLDER, filename))
-        url = f'/static/uploads/{filename}'
     photos = r.get_photos()
     if len(photos) >= 5:
-        return jsonify({'error': '最多只能上傳 5 張照片'}), 400
+        return jsonify({'error': '最多只能上傳 5 張照片，請先刪除舊照片'}), 400
+    url, uerr = store_upload(f)
+    if not url:
+        return jsonify({'error': uerr}), 400
     photos.append(url)
     r.photos = json.dumps(photos, ensure_ascii=False)
     r.photo_url = r.get_cover()
@@ -4935,18 +4964,9 @@ def admin_upload_logo():
     if err: return err
     if 'photo' not in request.files:
         return jsonify({'error': '未選擇檔案'}), 400
-    f = request.files['photo']
-    if f.filename == '' or not allowed_file(f.filename):
-        return jsonify({'error': '不支援的檔案格式'}), 400
-    if USE_CLOUDINARY:
-        url = _upload_to_cloudinary(f)
-        if not url:
-            return jsonify({'error': 'Cloudinary 上傳失敗'}), 500
-    else:
-        ext = f.filename.rsplit('.', 1)[1].lower()
-        filename = f'{uuid.uuid4().hex}.{ext}'
-        f.save(os.path.join(UPLOAD_FOLDER, filename))
-        url = f'/static/uploads/{filename}'
+    url, uerr = store_upload(request.files['photo'], 'logo_')
+    if not url:
+        return jsonify({'error': uerr}), 400
     SiteContent.query.filter_by(key='logo_url').delete()
     db.session.add(SiteContent(key='logo_url', value=url))
     db.session.commit()
@@ -4958,32 +4978,19 @@ def upload_photo():
     if err: return err
     if 'photo' not in request.files:
         return jsonify({'error': '未選擇檔案'}), 400
-    f = request.files['photo']
-    if f.filename == '' or not allowed_file(f.filename):
-        return jsonify({'error': '不支援的檔案格式（支援 PNG/JPG/GIF/WEBP）'}), 400
-
-    if USE_CLOUDINARY:
-        # ── 上傳至 Cloudinary ──
-        photo_url = _upload_to_cloudinary(f)
-        if not photo_url:
-            return jsonify({'error': 'Cloudinary 上傳失敗，請確認設定'}), 500
-    else:
-        # ── 存本地 ──
-        ext      = f.filename.rsplit('.', 1)[1].lower()
-        filename = f'{uuid.uuid4().hex}.{ext}'
-        f.save(os.path.join(UPLOAD_FOLDER, filename))
-        photo_url = f'/static/uploads/{filename}'
-
+    photo_url, uerr = store_upload(request.files['photo'])
+    if not photo_url:
+        return jsonify({'error': uerr}), 400
     return jsonify({'success': True, 'photo_url': photo_url})
 
 
-def _upload_to_cloudinary(file_storage) -> str:
+def _upload_to_cloudinary(file_storage, to_jpg=False) -> str:
     """上傳檔案至 Cloudinary，回傳安全 URL；失敗回傳空字串"""
     import hashlib as _hashlib, time as _time
     timestamp = str(int(_time.time()))
-    folder    = 'meeting_rooms'
+    folder    = CLOUDINARY_FOLDER
     # 簽章：參數依字母排序後串接 API secret
-    params_to_sign = f'folder={folder}&timestamp={timestamp}'
+    params_to_sign = f'folder={folder}' + ('&format=jpg' if to_jpg else '') + f'&timestamp={timestamp}'
     sig = _hashlib.sha1(
         (params_to_sign + CLOUDINARY_API_SECRET).encode()
     ).hexdigest()
@@ -4993,12 +5000,15 @@ def _upload_to_cloudinary(file_storage) -> str:
         # 確保 stream 從頭讀
         if hasattr(file_storage, 'stream') and hasattr(file_storage.stream, 'seek'):
             file_storage.stream.seek(0)
-        resp = http_requests.post(upload_url, data={
+        _data = {
             'api_key':   CLOUDINARY_API_KEY,
             'timestamp': timestamp,
             'folder':    folder,
             'signature': sig,
-        }, files={'file': (file_storage.filename, file_storage.stream,
+        }
+        if to_jpg:
+            _data['format'] = 'jpg'
+        resp = http_requests.post(upload_url, data=_data, files={'file': (file_storage.filename or 'upload', file_storage.stream,
                            file_storage.mimetype or 'image/jpeg')},
         timeout=30)
         data = resp.json()
@@ -7432,19 +7442,10 @@ def admin_update_redemption_record(record_id):
 def admin_upload_redemption_image():
     err = check_admin()
     if err: return err
-    f = request.files.get('image')
-    if not f or not allowed_file(f.filename):
-        return jsonify({'error': '請上傳圖片（png/jpg/gif/webp）'}), 400
-    if USE_CLOUDINARY:
-        url = _upload_to_cloudinary(f)
-        if url:
-            return jsonify({'url': url})
-        return jsonify({'error': 'Cloudinary 上傳失敗，請確認設定'}), 500
-    ext = f.filename.rsplit('.', 1)[1].lower()
-    filename = f'redemption_{uuid.uuid4().hex}.{ext}'
-    save_path = os.path.join(UPLOAD_FOLDER, filename)
-    f.save(save_path)
-    return jsonify({'url': f'/static/uploads/{filename}'})
+    url, uerr = store_upload(request.files.get('image'), 'redemption_')
+    if not url:
+        return jsonify({'error': uerr}), 400
+    return jsonify({'url': url})
 
 
 if __name__ == '__main__':

@@ -4031,15 +4031,18 @@ function resizeImage(file, maxSize = 1600) {
     img.onload = () => {
       URL.revokeObjectURL(url);
       let dw = img.width, dh = img.height;
-      if (dw <= maxSize && dh <= maxSize) { resolve(file); return; }
-      if (dw > dh) { dh = Math.round(dh * maxSize / dw); dw = maxSize; }
-      else         { dw = Math.round(dw * maxSize / dh); dh = maxSize; }
+      // 尺寸已夠小且檔案不大（< 4MB）時直接使用原檔
+      if (dw <= maxSize && dh <= maxSize && file.size < 4 * 1024 * 1024) { resolve(file); return; }
+      if (dw > maxSize || dh > maxSize) {
+        if (dw > dh) { dh = Math.round(dh * maxSize / dw); dw = maxSize; }
+        else         { dw = Math.round(dw * maxSize / dh); dh = maxSize; }
+      }
       const canvas = document.createElement('canvas');
       canvas.width = dw; canvas.height = dh;
       canvas.getContext('2d').drawImage(img, 0, 0, dw, dh);
       canvas.toBlob(blob => {
         if (!blob) { reject(new Error('縮放失敗')); return; }
-        resolve(new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }));
+        resolve(new File([blob], (((file.name || 'photo').replace(/\.[^.]+$/, '')) || 'photo') + '.jpg', { type: 'image/jpeg' }));
       }, 'image/jpeg', 0.9);
     };
     img.onerror = () => reject(new Error('圖片載入失敗'));
@@ -4067,7 +4070,7 @@ function autoCropImage(file, ratio, maxSize = 1200) {
       canvas.getContext('2d').drawImage(img, sx, sy, sw, sh, 0, 0, dw, dh);
       canvas.toBlob(blob => {
         if (!blob) { reject(new Error('裁切失敗')); return; }
-        resolve(new File([blob], file.name.replace(/\.[^.]+$/, '.jpg'), { type: 'image/jpeg' }));
+        resolve(new File([blob], (((file.name || 'photo').replace(/\.[^.]+$/, '')) || 'photo') + '.jpg', { type: 'image/jpeg' }));
       }, 'image/jpeg', 0.88);
     };
     img.onerror = () => reject(new Error('圖片載入失敗'));
@@ -6569,8 +6572,9 @@ function closeRedemptionItemModal() {
 }
 
 async function uploadRedemptionImage(input) {
-  const file = input.files[0];
-  if (!file) return;
+  const raw = input.files[0];
+  if (!raw) return;
+  let file; try { file = await resizeImage(raw, 1600); } catch { file = raw; }
   const fd = new FormData(); fd.append('image', file);
   try {
     const res = await fetch('/admin/api/redemption/upload-image', {
