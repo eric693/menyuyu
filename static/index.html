@@ -3606,6 +3606,8 @@ const _MSG_DEFAULTS = {
   msg_min_hours_alert: '預約失敗\n\n時段 {start}–{end} 只有 {duration}，\n此會議室每段最少需預約 {min} 小時。\n\n請重新選擇時段。',
   msg_min_hours_warn:  '⚠ 時段 {start}–{end} 只有 {duration}，此會議室每段最少需預約 {min} 小時，送出時將被擋回。',
   msg_advance_alert:   '此會議室需提前 {advance} 預約。\n最早可預約時段：{earliest}（台灣時間）',
+  msg_fragment_alert:  '無法預約此時段\n\n時段 {start}–{end} 會讓{side}方只剩 {gap} 的空檔，\n每段最少需 {min} 小時，其他客人將無法預約。\n\n建議時段：{suggest}',
+  msg_fragment_warn:   '⚠ 此時段會讓{side}方只剩 {gap} 的空檔（每段最少需 {min} 小時）。建議時段：{suggest}',
 };
 let _msgTpl = {};
 function fmtMsg(key, vars) {
@@ -3807,6 +3809,8 @@ async function loadRooms() {
           data-type="${esc(r.room_type)}"
           data-min-hours="${r.min_hours || 1}"
           data-advance-minutes="${r.advance_minutes || 0}"
+          data-cleaning-buffer="${r.cleaning_buffer || 0}"
+          data-prevent-fragment="${r.prevent_fragment ? '1' : '0'}"
           onclick="selectRoom(this)">
           <div class="selected-check">&#10003;</div>
           ${photoHTML}
@@ -3880,6 +3884,8 @@ function selectRoom(el) {
   state.roomType = type;
   state.minHours = minHours;
   state.advanceMinutes = advanceMinutes;
+  state.cleaningBuffer  = parseInt(el.dataset.cleaningBuffer) || 0;
+  state.preventFragment = el.dataset.preventFragment === '1';
   state.date     = null;
   state.startTime = null;
   state.endTime   = null;
@@ -4324,6 +4330,58 @@ function segFillsGap(seg) {
   return beforeUnavail && afterUnavail;
 }
 
+// ── 防止零碎空檔：預約後前後剩下的空檔需為 0 或 ≥ 最低時數（與後端 _fragment_violation 一致）──
+function _fmtMins(m) {
+  return m >= 60 ? Math.floor(m/60) + ' 小時' + (m%60 ? ' ' + m%60 + ' 分鐘' : '') : m + ' 分鐘';
+}
+function fragmentIssue(seg, allSegs) {
+  if (!state.preventFragment) return null;
+  const minM = Math.round((state.minHours || 0) * 60);
+  if (minM <= 0) return null;
+  const buf = state.cleaningBuffer || 0;
+  const others = new Set();
+  (allSegs || []).forEach(o => {
+    if (o === seg) return;
+    const oe = toMin(o.end) + buf;
+    for (let i = timeToSlot(o.start); i < SLOT_COUNT && SLOT_START_HOUR*60 + i*30 < oe; i++) others.add(i);
+  });
+  const busy = i => i < 0 || i >= SLOT_COUNT || blockedSlots.has(i) || others.has(i);
+  const sIdx = timeToSlot(seg.start);
+  let k = sIdx; while (!busy(k - 1)) k--;
+  const before = (sIdx - k) * 30;
+  const a = toMin(seg.end) + buf;
+  let t = a;
+  while (true) {
+    const idx = Math.floor((t - SLOT_START_HOUR*60) / 30);
+    if (busy(idx)) break;
+    t = SLOT_START_HOUR*60 + (idx + 1) * 30;
+  }
+  const after = t - a;
+  if (before > 0 && before < minM) return { side: '前', gap: before };
+  if (after  > 0 && after  < minM) return { side: '後', gap: after };
+  return null;
+}
+// 同樣時長下，不會留下零碎空檔的建議開始時間
+function suggestFragmentFreeStarts(durSlots) {
+  const out = [];
+  for (let st = 0; st + durSlots <= SLOT_COUNT; st++) {
+    let ok = true;
+    for (let i = st; i < st + durSlots; i++) if (blockedSlots.has(i)) { ok = false; break; }
+    if (!ok) continue;
+    const seg = { start: slotToTime(st), end: slotToTime(st + durSlots) };
+    if (!fragmentIssue(seg, [seg])) out.push(seg.start + '–' + seg.end);
+  }
+  return out;
+}
+function fragmentMsg(key, seg, issue) {
+  const durSlots = (toMin(seg.end) - toMin(seg.start)) / 30;
+  const sug = suggestFragmentFreeStarts(durSlots);
+  return fmtMsg(key, {
+    start: seg.start, end: seg.end, side: issue.side, gap: _fmtMins(issue.gap),
+    min: state.minHours, suggest: sug.length ? sug.slice(0, 6).join('、') : '（此時長目前沒有合適時段，請調整時長）'
+  });
+}
+
 function showSelectionBar() {
   if (selectedSlots.size === 0) return;
   const bar = document.getElementById('tsbBar');
@@ -4370,7 +4428,17 @@ function showSelectionBar() {
     conflictEl.style.color = '#7a5c00';
     conflictEl.style.display = 'block';
   } else {
-    conflictEl.style.display = 'none';
+    const fragSeg = (state.segments || []).find(sg => fragmentIssue(sg, state.segments));
+    if (fragSeg) {
+      document.getElementById('conflictText').textContent =
+        fragmentMsg('msg_fragment_warn', fragSeg, fragmentIssue(fragSeg, state.segments));
+      conflictEl.style.background = '#fffbe6';
+      conflictEl.style.borderColor = '#f0c040';
+      conflictEl.style.color = '#7a5c00';
+      conflictEl.style.display = 'block';
+    } else {
+      conflictEl.style.display = 'none';
+    }
   }
 }
 
@@ -4582,6 +4650,11 @@ async function submitBooking() {
         return; // 阻止送出
       }
     }
+  }
+  // ★ 防止零碎空檔
+  for (const seg of segs) {
+    const issue = fragmentIssue(seg, segs);
+    if (issue) { alert(fragmentMsg('msg_fragment_alert', seg, issue)); return; }
   }
 
   const hasMultiSeg = segs.length > 1;

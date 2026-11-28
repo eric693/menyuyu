@@ -1369,6 +1369,8 @@ class Room(db.Model):
     min_hours        = db.Column(db.Float, default=1.0)   # 最低預約時數（0=不限)
     cleaning_buffer  = db.Column(db.Integer, default=0)   # 清潔緩衝時間（分鐘）
     advance_minutes  = db.Column(db.Integer, default=0)   # 最短提前預約分鐘數（0=不限）
+    prevent_fragment = db.Column(db.Boolean, default=False)  # 禁止預約後留下不足最低時數的零碎空檔（後台逐間開啟）
+    block_prices     = db.Column(db.Text)   # 時段制：此空間自訂價格 JSON {"blocks":{id:價},"combos":{索引:價}}；空＝用全站價格
     sort_order  = db.Column(db.Integer, default=0)
     created_at  = db.Column(db.DateTime, default=tw_now)
     time_config = db.Column(db.Text)
@@ -1413,6 +1415,8 @@ class Room(db.Model):
             'min_hours': float(self.min_hours or 1.0),
             'cleaning_buffer': int(self.cleaning_buffer or 0),
             'advance_minutes': int(self.advance_minutes or 0),
+            'prevent_fragment': bool(self.prevent_fragment),
+            'block_prices': self.block_prices or '',
             'sort_order': self.sort_order or 0,
             'time_config': self.time_config or '',
         }
@@ -1657,6 +1661,8 @@ class Member(db.Model):
         self.password_hash = generate_password_hash(pw)
 
     def check_password(self, pw):
+        if not self.password_hash:   # LINE 登入建立的會員沒有密碼
+            return False
         return check_password_hash(self.password_hash, pw)
 
     def to_dict(self):
@@ -2027,33 +2033,48 @@ def _load_slot_context(room_id, date, exclude_id=None):
     return buffer, bookings_with_segs, blocked
 
 
-def check_availability(room_id, date, start_time, end_time, exclude_id=None):
-    """檢查單一時段是否可用（含清潔緩衝及封鎖時段）。"""
+def _seg_range(start_time, end_time):
+    """時段轉分鐘；結束 ≤ 開始視為跨日（例：18:00–02:00 → 1080–1560）。"""
     def m(t): h, mn = map(int, t.split(':')); return h*60+mn
     s, e = m(start_time), m(end_time)
+    if e <= s:
+        e += 24 * 60
+    return s, e
+
+
+def check_availability(room_id, date, start_time, end_time, exclude_id=None, ignore_buffer=False):
+    """檢查單一時段是否可用（含清潔緩衝及封鎖時段）。時段制（固定場次）不套用清潔緩衝。"""
+    s, e = _seg_range(start_time, end_time)
     buffer, bws, blocked = _load_slot_context(room_id, date, exclude_id)
+    if ignore_buffer:
+        buffer = 0
     for _, segs in bws:
         for seg in segs:
-            if not (e <= m(seg['start']) or s >= m(seg['end']) + buffer):
+            ss, se = _seg_range(seg['start'], seg['end'])
+            if not (e <= ss or s >= se + buffer):
                 return False
     for bl in blocked:
-        if not (e <= m(bl.start_time) or s >= m(bl.end_time)):
+        bs, be = _seg_range(bl.start_time, bl.end_time)
+        if not (e <= bs or s >= be):
             return False
     return True
 
 
-def check_segments_availability(room_id, date, segments, exclude_id=None):
+def check_segments_availability(room_id, date, segments, exclude_id=None, ignore_buffer=False):
     """批次檢查多段時段是否全部可用（只查一次資料庫）。"""
-    def m(t): h, mn = map(int, t.split(':')); return h*60+mn
     buffer, bws, blocked = _load_slot_context(room_id, date, exclude_id)
+    if ignore_buffer:
+        buffer = 0
     for seg in segments:
-        s, e = m(seg['start']), m(seg['end'])
+        s, e = _seg_range(seg['start'], seg['end'])
         for _, existing_segs in bws:
             for eseg in existing_segs:
-                if not (e <= m(eseg['start']) or s >= m(eseg['end']) + buffer):
+                es, ee = _seg_range(eseg['start'], eseg['end'])
+                if not (e <= es or s >= ee + buffer):
                     return False, seg
         for bl in blocked:
-            if not (e <= m(bl.start_time) or s >= m(bl.end_time)):
+            bs, be = _seg_range(bl.start_time, bl.end_time)
+            if not (e <= bs or s >= be):
                 return False, seg
     return True, None
 
@@ -2078,6 +2099,72 @@ def _segment_fills_gap(room, date, start_time, end_time):
 
     s, e = m(start_time), m(end_time)
     return side_unavailable(s - 30, s) and side_unavailable(e, e + 30)
+
+
+def _fragment_violation(room, date, segments):
+    """防止零碎空檔：預約後，前後剩下的空檔必須是 0 或 ≥ 最低預約時數。
+
+    規則與現有可用性一致：既有預約之後需保留清潔緩衝；新預約可緊接在下一筆預約之前。
+    - 前方空檔＝上一個不可預約時間點 → 本段開始
+    - 後方空檔＝本段結束＋清潔緩衝 → 下一個不可預約時間點
+    回傳 None（通過）或 dict(start, end, side, gap, min)。"""
+    if not room or not room.prevent_fragment:
+        return None
+    min_h = float(room.min_hours or 0)
+    if min_h <= 0:
+        return None
+    min_m = int(round(min_h * 60))
+
+    def m(t): h, mn = map(int, t.split(':')); return h*60+mn
+    buffer, bws, blocked = _load_slot_context(room.id, date)
+    busy = [(0, 8 * 60), (22 * 60, 24 * 60)]                       # 時段格線外
+    for _, segs in bws:                                             # 既有預約＋清潔
+        for sg in segs:
+            busy.append((m(sg['start']), m(sg['end']) + buffer))
+    for bl in blocked:                                              # 後台封鎖
+        busy.append((m(bl.start_time), m(bl.end_time)))
+    periods = sorted((m(p['start']), m(p['end'])) for p in _get_open_periods(room, date))
+    if periods:                                                     # 非開放時間
+        cur = 0
+        for ps, pe in periods:
+            if ps > cur: busy.append((cur, ps))
+            cur = max(cur, pe)
+        busy.append((cur, 24 * 60))
+    adv = int(room.advance_minutes or 0)                            # 已過去／未達提前時間
+    now_tw = datetime.now(timezone.utc) + timedelta(hours=8)
+    today = now_tw.strftime('%Y-%m-%d')
+    if date == today:
+        busy.append((0, now_tw.hour * 60 + now_tw.minute + adv))
+    elif date < today:
+        return None
+    segs = [(m(sg['start']), m(sg['end'])) for sg in segments]
+
+    for i, (s, e) in enumerate(segs):
+        others = [(os_, oe + buffer) for j, (os_, oe) in enumerate(segs) if j != i]
+        iv = busy + others
+        prev_end = max([b for a, b in iv if b <= s] + [0])
+        before = s - prev_end
+        a_ = e + buffer
+        if any(a <= a_ < b for a, b in iv):
+            after = 0
+        else:
+            nxt = min([a for a, b in iv if a >= a_] + [24 * 60])
+            after = nxt - a_
+        for side, gap in (('前', before), ('後', after)):
+            if 0 < gap < min_m:
+                return {'start': f'{s//60:02d}:{s%60:02d}', 'end': f'{e//60:02d}:{e%60:02d}',
+                        'side': side, 'gap': gap, 'min': min_h}
+    return None
+
+
+def _fragment_message(v):
+    g = v['gap']
+    gap_str = (f'{g // 60} 小時' + (f' {g % 60} 分鐘' if g % 60 else '')) if g >= 60 else f'{g} 分鐘'
+    min_disp = int(v['min']) if v['min'] == int(v['min']) else v['min']
+    tpl = SiteContent.get('msg_fragment_server') or \
+        '時段 {start}–{end} 會讓{side}方只剩 {gap} 的空檔（每段最少需 {min} 小時），其他客人將無法預約。請調整開始時間，讓時段緊接在已預約時段或開放時間的前後。'
+    return (tpl.replace('{start}', v['start']).replace('{end}', v['end']).replace('{side}', v['side'])
+               .replace('{gap}', gap_str).replace('{min}', str(min_disp)))
 
 
 def _within_open_periods(room, date_str, start_time, end_time):
@@ -2160,9 +2247,10 @@ def get_booked_slots(room_id, date):
     result = []
     for b, segs in bws:
         for seg in segs:
+            _end = seg['end'] if _seg_range(seg['start'], seg['end'])[1] < 24 * 60 else '23:59'  # 跨日時段：舊版格線只到當日
             result.append({'start': seg['start'],
-                           'end': _add_min(seg['end'], buffer),
-                           'actual_end': seg['end'],
+                           'end': _add_min(_end, buffer) if _end != '23:59' else '23:59',
+                           'actual_end': _end,
                            'booking_number': b.booking_number})
     for bl in blocked:
         result.append({'start': bl.start_time, 'end': bl.end_time,
@@ -2187,9 +2275,26 @@ def upsert_line_user(user_id, display_name=''):
 # Static Files
 # ─────────────────────────────────────────────
 
+# 新版前台專用網域（首頁直接顯示 /v2）
+V2_HOSTS = [h.strip().lower() for h in os.environ.get('V2_HOSTS', 'menyuyu.crownai.ink').split(',') if h.strip()]
+
+
+def _is_v2_host():
+    return (request.host or '').split(':')[0].lower() in V2_HOSTS
+
+
 @app.route('/')
 def index():
+    if _is_v2_host():
+        return send_from_directory('static/v2', 'index.html')
     return send_from_directory('static', 'index.html')
+
+
+# ── 新版前台（時段制，靜態檔在 static/v2/）──
+@app.route('/v2')
+@app.route('/v2/')
+def index_v2():
+    return send_from_directory('static/v2', 'index.html')
 
 
 # ── PWA：manifest／service worker／圖示 ──
@@ -2284,7 +2389,8 @@ def get_site_content():
             'reg_show_email', 'reg_show_phone', 'show_chat_widget', 'member_area_public',
             'points_per_amount', 'barcode_instructions',
             'label_booked', 'label_cleaning', 'label_blocked',
-            'msg_min_hours_alert', 'msg_min_hours_warn', 'msg_min_hours_server', 'msg_advance_alert']
+            'msg_min_hours_alert', 'msg_min_hours_warn', 'msg_min_hours_server', 'msg_advance_alert',
+            'msg_fragment_alert', 'msg_fragment_warn', 'msg_fragment_server']
 
     data = {k: SiteContent.get(k) for k in keys}
     # 會員資料欄位顯示 / 標籤設定（後台「會員管理 → 會員資料欄位顯示設定」）
@@ -2299,6 +2405,8 @@ def get_site_content():
     if not data.get('member_area_public'):
         data['member_area_public'] = '0'
     data['member_modules'] = __import__('json').dumps(member_module_modes())
+    # LIFF 只能在其 Endpoint 網域使用：新版網域需另設 LIFF_ID_V2，未設定時不顯示 LINE 登入
+    data['liff_id'] = LIFF_ID_V2 if _is_v2_host() else LIFF_ID
     # chat_quick_replies：若未設定則回傳預設值
     data['chat_quick_replies'] = SiteContent.get('chat_quick_replies') or \
         '[{"label":"查看空間","text":"有哪些空間可以預約？"},{"label":"LINE 預約","text":"如何用LINE預約？"},{"label":"網頁預約","text":"如何用網頁預約？"},{"label":"費用說明","text":"費用怎麼計算？"}]'
@@ -2357,6 +2465,141 @@ def _get_open_periods(room, date_str: str) -> list:
     result.sort(key=lambda x: x['start'])
     return result
 
+# ═════════════════════════════════════════════
+# 時段制（早／午／晚＋組合優惠）
+# ═════════════════════════════════════════════
+DEFAULT_BLOCK_CONFIG = {
+    'title': '想待多久，就選適合你的時段',
+    'desc':  '採時段式收費，選好時段即可線上預約，可一次預約多個時段，組合時段自動套用優惠價。',
+    'blocks': [
+        {'id': 'morning',   'name': '早', 'start': '07:00', 'end': '12:00', 'price': 130},
+        {'id': 'afternoon', 'name': '午', 'start': '12:00', 'end': '18:00', 'price': 180},
+        {'id': 'night',     'name': '晚', 'start': '18:00', 'end': '02:00', 'price': 180},
+    ],
+    'combos': [
+        {'name': '雙時段', 'blocks': ['morning', 'afternoon'], 'price': 250},
+        {'name': '雙時段', 'blocks': ['afternoon', 'night'], 'price': 250},
+        {'name': '全天',   'blocks': ['morning', 'afternoon', 'night'], 'price': 300},
+    ],
+}
+
+
+def get_block_config():
+    import json as _j
+    try:
+        cfg = _j.loads(SiteContent.get('block_config') or '{}')
+    except Exception:
+        cfg = {}
+    if not isinstance(cfg, dict) or not cfg.get('blocks'):
+        cfg = _j.loads(_j.dumps(DEFAULT_BLOCK_CONFIG))
+    cfg.setdefault('title', DEFAULT_BLOCK_CONFIG['title'])
+    cfg.setdefault('desc', DEFAULT_BLOCK_CONFIG['desc'])
+    cfg.setdefault('combos', [])
+    return cfg
+
+
+def room_block_config(room):
+    """全站時段設定，套上此空間的自訂價格（若有）。"""
+    import json as _j
+    cfg = get_block_config()
+    try:
+        ov = _j.loads(room.block_prices) if room is not None and room.block_prices else {}
+    except Exception:
+        ov = {}
+    bp, cp = ov.get('blocks') or {}, ov.get('combos') or {}
+    for b in cfg['blocks']:
+        if str(bp.get(b['id'], '')).strip() != '':
+            b['price'] = int(float(bp[b['id']]))
+    for i, c in enumerate(cfg['combos']):
+        if str(cp.get(str(i), '')).strip() != '':
+            c['price'] = int(float(cp[str(i)]))
+    return cfg
+
+
+def calc_block_price(cfg, block_ids):
+    """選取多個時段時的最低價（自動套用最划算的組合優惠）。回傳 (價格, [套用說明])。"""
+    blocks = {b['id']: b for b in cfg['blocks']}
+    ids = [i for i in dict.fromkeys(block_ids) if i in blocks]
+    idx = {bid: n for n, bid in enumerate(ids)}
+    items = [(1 << idx[bid], int(blocks[bid]['price']), f"{blocks[bid]['name']}") for bid in ids]
+    for c in cfg.get('combos', []):
+        if c.get('blocks') and all(x in idx for x in c['blocks']):
+            mask = 0
+            for x in c['blocks']:
+                mask |= 1 << idx[x]
+            items.append((mask, int(c['price']),
+                          f"{c.get('name', '組合')}（{'＋'.join(blocks[x]['name'] for x in c['blocks'])}）"))
+    full = (1 << len(ids)) - 1
+    from functools import lru_cache
+
+    @lru_cache(None)
+    def best(mask):
+        if mask == 0:
+            return 0, ()
+        low = mask & -mask
+        res = None
+        for im, price, label in items:
+            if im & low and (im & mask) == im:
+                sub = best(mask & ~im)
+                cand = (price + sub[0], (label,) + sub[1])
+                if res is None or cand[0] < res[0]:
+                    res = cand
+        return res
+    total, labels = best(full)
+    return total, list(labels)
+
+
+def block_segments(cfg, block_ids):
+    """把選取的時段依時間排序並合併相連的時段，回傳 segments。"""
+    blocks = {b['id']: b for b in cfg['blocks']}
+    chosen = sorted((blocks[i] for i in dict.fromkeys(block_ids) if i in blocks),
+                    key=lambda b: _seg_range(b['start'], b['end'])[0])
+    segs = []
+    for b in chosen:
+        if segs and segs[-1]['end'] == b['start'] and _seg_range(segs[-1]['start'], segs[-1]['end'])[1] < 24 * 60:
+            segs[-1]['end'] = b['end']
+            segs[-1]['blocks'].append(b['id'])
+        else:
+            segs.append({'start': b['start'], 'end': b['end'], 'blocks': [b['id']]})
+    return segs
+
+
+def _block_open(room, date, b):
+    """時段是否可預約：未過期（含提前預約限制）且與既有預約／封鎖不重疊。"""
+    s, _ = _seg_range(b['start'], b['end'])
+    now_tw = datetime.now(timezone.utc) + timedelta(hours=8)
+    adv = int(room.advance_minutes or 0)
+    start_dt = datetime.strptime(f'{date} {b["start"]}', '%Y-%m-%d %H:%M')
+    if start_dt < (now_tw + timedelta(minutes=adv)).replace(tzinfo=None):
+        return False
+    return check_availability(room.id, date, b['start'], b['end'], ignore_buffer=True)
+
+
+@app.route('/api/block-config')
+def api_block_config():
+    return jsonify(get_block_config())
+
+
+@app.route('/api/rooms/<int:room_id>/blocks')
+def room_blocks(room_id):
+    date = request.args.get('date')
+    if not date:
+        return jsonify({'error': 'Missing date'}), 400
+    room = Room.query.get_or_404(room_id)
+    cfg = room_block_config(room)
+    for b in cfg['blocks']:
+        b['available'] = _block_open(room, date, b)
+    return jsonify(cfg)
+
+
+@app.route('/api/rooms/<int:room_id>/block-quote')
+def room_block_quote(room_id):
+    room = Room.query.get_or_404(room_id)
+    ids = [x for x in (request.args.get('blocks') or '').split(',') if x]
+    price, labels = calc_block_price(room_block_config(room), ids)
+    return jsonify({'price': price, 'applied': labels})
+
+
 @app.route('/api/rooms/<int:room_id>/availability')
 def room_availability(room_id):
     date = request.args.get('date')
@@ -2414,9 +2657,35 @@ def create_booking():
             h, mn = map(int, t.split(':'))
             return h * 60 + mn
 
+        # 時段制：前台傳 blocks（時段 id 陣列）
+        _block_price = None
+        _block_ids = [x for x in (data.get('blocks') or []) if isinstance(x, str)]
+        if _block_ids:
+            _bcfg = room_block_config(room)
+            _bmap = {b['id']: b for b in _bcfg['blocks']}
+            _block_ids = sorted((x for x in dict.fromkeys(_block_ids) if x in _bmap),
+                                key=lambda x: _seg_range(_bmap[x]['start'], _bmap[x]['end'])[0])
+            if not _block_ids:
+                return jsonify({'error': '請選擇時段'}), 400
+            for _bid in _block_ids:
+                if not _block_open(room, data['date'], _bmap[_bid]):
+                    return jsonify({'error': f'{_bmap[_bid]["name"]}時段（{_bmap[_bid]["start"]}–{_bmap[_bid]["end"]}）已無法預約，請重新選擇'}), 400
+            segments = [{'start': sg['start'], 'end': sg['end']} for sg in block_segments(_bcfg, _block_ids)]
+            _block_price, _block_labels = calc_block_price(_bcfg, _block_ids)
+            dur = sum(_seg_range(sg['start'], sg['end'])[1] - _seg_range(sg['start'], sg['end'])[0] for sg in segments) / 60
+            start_time    = segments[0]['start']
+            end_time      = segments[-1]['end']
+            segments_json = _json.dumps(segments, ensure_ascii=False)
+            if not data.get('note'):
+                data['note'] = ''
+            data['note'] = (f"[時段] {'、'.join(_bmap[x]['name'] for x in _block_ids)}"
+                            f"｜{'＋'.join(_block_labels)}" + (f"\n{data['note']}" if data['note'] else ''))
+
         # 支援多段時段
-        segments = data.get('segments')
-        if segments and len(segments) > 0:
+        segments = segments if _block_ids else data.get('segments')
+        if _block_ids:
+            pass
+        elif segments and len(segments) > 0:
             ok, conflict = check_segments_availability(room.id, data['date'], segments)
             if not ok:
                 return jsonify({'error': f'時段 {conflict["start"]}–{conflict["end"]} 已被預約，請選擇其他時間'}), 400
@@ -2444,6 +2713,10 @@ def create_booking():
                     _msg = _tpl.replace('{min}', str(min_disp)).replace('{selected}', _sel_str)
                     return jsonify({'error': _msg}), 400
 
+            _frag = _fragment_violation(room, data['date'], segments)
+            if _frag:
+                return jsonify({'error': _fragment_message(_frag)}), 400
+
             start_time    = segments[0]['start']
             end_time      = segments[-1]['end']
             segments_json = _json.dumps(segments, ensure_ascii=False)
@@ -2462,13 +2735,18 @@ def create_booking():
                 min_disp = int(min_h) if min_h == int(min_h) else min_h
                 return jsonify({'error': f'此會議室每次最少預約 {min_disp} 小時'}), 400
 
+            _frag = _fragment_violation(room, data['date'],
+                                        [{'start': data['start_time'], 'end': data['end_time']}])
+            if _frag:
+                return jsonify({'error': _fragment_message(_frag)}), 400
+
             start_time    = data['start_time']
             end_time      = data['end_time']
             segments_json = None
 
-        # 最短提前預約時間檢查
+        # 最短提前預約時間檢查（時段制已於 _block_open 檢查）
         adv = int(room.advance_minutes or 0)
-        if adv > 0:
+        if adv > 0 and not _block_ids:
             now_tw = datetime.now(timezone.utc) + timedelta(hours=8)
             cutoff = now_tw + timedelta(minutes=adv)
             from datetime import datetime as _dt2
@@ -2491,7 +2769,7 @@ def create_booking():
         if dur > 24:
             return jsonify({'error': '單次預約不能超過 24 小時'}), 400
 
-        original_price = max(0, int(dur * room.hourly_rate))
+        original_price = _block_price if _block_price is not None else max(0, int(dur * room.hourly_rate))
         price = original_price
         coupon_code    = ''
         discount_amount = 0
@@ -2570,7 +2848,17 @@ def create_booking():
                 coupon_code = (_coupon_code if not coupon_code
                                else coupon_code + '+' + _coupon_code)
 
-        line_uid = data.get('line_user_id', '')
+        _me_member = Member.query.get(session['member_id'])
+        line_uid = data.get('line_user_id', '') or (_me_member.line_user_id or '')
+        # LINE 登入的會員若尚未有手機／Email，以本次預約填寫的資料補上（不與他人重複時）
+        _ph = (data.get('phone') or '').strip()
+        _em = (data.get('email') or '').strip().lower()
+        if _ph and not _me_member.phone and not Member.query.filter(Member.phone == _ph, Member.id != _me_member.id).first():
+            _me_member.phone = _ph
+        if _em and not _me_member.email and not Member.query.filter(Member.email == _em, Member.id != _me_member.id).first():
+            _me_member.email = _em
+            if _me_member.line_user_id and not _me_member.password_hash:
+                _me_member.is_verified_email = None   # LINE 會員已由 LINE 驗證身分，補上的 Email 不需再驗證
         if not line_uid and data.get('phone'):
             lu = LineUser.query.filter_by(phone=data['phone']).first()
             if lu:
@@ -2588,7 +2876,8 @@ def create_booking():
         _book_lock = _get_booking_lock(room.id, data['date'])
         with _book_lock:
             if segments and len(segments) > 0:
-                ok2, conflict2 = check_segments_availability(room.id, data['date'], segments)
+                ok2, conflict2 = check_segments_availability(room.id, data['date'], segments,
+                                                              ignore_buffer=bool(_block_ids))
                 if not ok2:
                     return jsonify({'error': f'時段 {conflict2["start"]}–{conflict2["end"]} 已被搶訂，請重新選擇'}), 400
             else:
@@ -2665,6 +2954,8 @@ def bookings_by_member():
         conditions.append(Booking.customer_phone == member.phone)
     if member.email:
         conditions.append(Booking.customer_email == member.email)
+    if member.line_user_id:
+        conditions.append(Booking.line_user_id == member.line_user_id)
     if not conditions:
         return jsonify([])
     q = Booking.query.filter(db.or_(*conditions)) \
@@ -2682,7 +2973,8 @@ def member_cancel_booking(bid):
     # 確認是本人的預約
     is_owner = (
         (member.phone and b.customer_phone == member.phone) or
-        (member.email and b.customer_email == member.email)
+        (member.email and b.customer_email == member.email) or
+        (member.line_user_id and b.line_user_id == member.line_user_id)
     )
     if not is_owner:
         return jsonify({'error': '無權限取消此預約'}), 403
@@ -3400,6 +3692,15 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
             booked = get_booked_slots(sess['room_id'], sess['date'])
             reply_line(rtok, [
                 flex_not_found(f'此會議室最少需預約 {_min_disp} 小時', '請選擇較長的時段'),
+                flex_select_slot(sess['room_name'], sess['date'], booked, sess['room_id'], adv)
+            ])
+            return True
+        # 防止零碎空檔（與網頁一致）
+        _frag = _fragment_violation(room_obj, sess['date'], [{'start': start_t, 'end': end_t}])
+        if _frag:
+            booked = get_booked_slots(sess['room_id'], sess['date'])
+            reply_line(rtok, [
+                flex_not_found('此時段會留下無法預約的零碎空檔', _fragment_message(_frag)),
                 flex_select_slot(sess['room_name'], sess['date'], booked, sess['room_id'], adv)
             ])
             return True
@@ -4285,6 +4586,8 @@ def admin_add_room():
                  min_hours=float(d.get('min_hours', 1.0)),
                  cleaning_buffer=int(d.get('cleaning_buffer', 0)),
                  advance_minutes=int(d.get('advance_minutes', 0)),
+                 prevent_fragment=bool(d.get('prevent_fragment', False)),
+                 block_prices=d.get('block_prices') or None,
                  description=d.get('description',''),
                  amenities=json.dumps(amenities, ensure_ascii=False),
                  floor=d.get('floor',''), photo_url=d.get('photo_url',''),
@@ -4305,7 +4608,7 @@ def admin_update_room(rid):
     d = request.get_json() or {}
     try:
         for f in ['name','room_type','capacity','capacity_min','hourly_rate','min_hours','cleaning_buffer',
-                  'advance_minutes','description','floor','is_active','sort_order','time_config']:
+                  'advance_minutes','prevent_fragment','block_prices','description','floor','is_active','sort_order','time_config']:
             if f in d:
                 setattr(room, f, d[f])
         # 封面照片：同步進 photos 陣列並設為封面（前台以 photos 為準）
@@ -5033,6 +5336,14 @@ with app.app_context():
                 _conn.execute(db.text('ALTER TABLE rooms ADD COLUMN advance_minutes INTEGER DEFAULT 0'))
                 _conn.commit()
                 print('[migrate] 新增 rooms.advance_minutes 欄位')
+            if 'block_prices' not in _rm_cols:
+                _conn.execute(db.text('ALTER TABLE rooms ADD COLUMN block_prices TEXT'))
+                _conn.commit()
+                print('[migrate] 新增 rooms.block_prices 欄位')
+            if 'prevent_fragment' not in _rm_cols:
+                _conn.execute(db.text('ALTER TABLE rooms ADD COLUMN prevent_fragment BOOLEAN DEFAULT FALSE'))
+                _conn.commit()
+                print('[migrate] 新增 rooms.prevent_fragment 欄位')
     except Exception as e:
         print(f'[migrate] rooms 欄位補齊略過：{e}')
     # ── bookings 欄位補齊（status, coupon, discount）──
@@ -5522,6 +5833,66 @@ def _member_session_check():
         session.pop('member_id', None)
         return None
     return m
+
+
+# ── LINE 登入（LIFF access token → 驗證 → 登入或自動建立會員）──
+LIFF_ID_V2 = os.environ.get('LIFF_ID_V2', '')   # 新版前台網域專用的 LIFF（Endpoint 設為新網域）
+LINE_LOGIN_CHANNEL_IDS = {c for c in (
+    [x.strip() for x in os.environ.get('LINE_LOGIN_CHANNEL_ID', '').split(',')] +
+    [l.split('-')[0] for l in (LIFF_ID, LIFF_ID_V2) if l]) if c}
+
+
+@app.route('/api/members/line-login', methods=['POST'])
+def member_line_login():
+    token = ((request.get_json() or {}).get('access_token') or '').strip()
+    if not token:
+        return jsonify({'error': '缺少 LINE 登入資訊'}), 400
+    try:
+        v = http_requests.get('https://api.line.me/oauth2/v2.1/verify',
+                              params={'access_token': token}, timeout=8)
+        vd = v.json() if v.ok else {}
+        if not v.ok or str(vd.get('client_id')) not in LINE_LOGIN_CHANNEL_IDS or int(vd.get('expires_in', 0)) <= 0:
+            return jsonify({'error': 'LINE 登入驗證失敗，請重新登入'}), 401
+        pr = http_requests.get('https://api.line.me/v2/profile',
+                               headers={'Authorization': f'Bearer {token}'}, timeout=8)
+        if not pr.ok:
+            return jsonify({'error': '無法取得 LINE 個人資料'}), 401
+        prof = pr.json()
+    except Exception as e:
+        print(f'[line-login] {type(e).__name__}: {e}')
+        return jsonify({'error': 'LINE 服務暫時無法連線，請稍後再試'}), 503
+
+    uid = prof.get('userId')
+    name = (prof.get('displayName') or 'LINE 會員').strip()[:50]
+    if not uid:
+        return jsonify({'error': '無法取得 LINE 帳號'}), 401
+
+    # 找既有會員：已綁定此 LINE → 曾以 LINE 綁定手機的 LineUser → 新建
+    m = Member.query.filter_by(line_user_id=uid).first()
+    lu = LineUser.query.filter_by(line_user_id=uid).first()
+    if not m and lu and lu.phone:
+        m = Member.query.filter_by(phone=lu.phone).first()
+        if m and not m.line_user_id:
+            m.line_user_id = uid
+    created = False
+    if not m:
+        m = Member(name=name, line_user_id=uid, is_verified_email=False, is_verified_phone=False)
+        db.session.add(m)
+        created = True
+    if m.is_blocked:
+        db.session.rollback()
+        return jsonify({'error': f'此帳號已被停用。{("原因：" + m.block_reason) if m.block_reason else ""}'}), 403
+    if not lu:
+        db.session.add(LineUser(line_user_id=uid, display_name=name))
+    elif not lu.display_name:
+        lu.display_name = name
+    m.last_login = tw_now()
+    db.session.commit()
+    session['member_id'] = m.id
+    d = m.to_dict()
+    d['created'] = created
+    d['needs_contact'] = not (m.phone and m.email)
+    return jsonify({'success': True, 'member': d})
 
 
 @app.route('/api/members/register', methods=['POST'])

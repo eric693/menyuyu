@@ -1082,6 +1082,24 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
                 <p style="font-size:12px;color:var(--ink-60);margin-top:10px;">關閉後，前台右下角的聊天按鈕將隱藏。</p>
               </div>
             </div>
+            <!-- 時段方案（新版前台） -->
+            <div class="content-section" style="grid-column:1/-1;">
+              <div class="cs-head">時段方案（新版前台 /v2）</div>
+              <div class="cs-body">
+                <p style="font-size:12px;color:var(--ink-60);margin-bottom:14px;line-height:1.7;">
+                  新版前台以「時段」為單位預約：客人可一次選多個時段，每個時段可由不同客人預約。選到符合的組合時自動套用優惠價。<br>
+                  結束時間早於開始時間代表跨日（例如 18:00–02:00）。個別空間可在「會議室管理 → 編輯」另設價格。
+                </p>
+                <div class="cs-field"><label class="cs-label">價格區標題</label><input class="finput" type="text" id="bc-title"></div>
+                <div class="cs-field"><label class="cs-label">價格區說明</label><textarea class="finput" id="bc-desc" rows="2" style="resize:vertical;"></textarea></div>
+                <div style="font-size:13px;font-weight:600;margin:16px 0 8px;">單一時段</div>
+                <div id="bc-blocks"></div>
+                <button type="button" class="btn btn-outline btn-sm" onclick="bcAddBlock()" style="margin-top:8px;">＋ 新增時段</button>
+                <div style="font-size:13px;font-weight:600;margin:20px 0 8px;">組合優惠</div>
+                <div id="bc-combos"></div>
+                <button type="button" class="btn btn-outline btn-sm" onclick="bcAddCombo()" style="margin-top:8px;">＋ 新增組合</button>
+              </div>
+            </div>
             <!-- 會員專區各區塊顯示設定 -->
             <div class="content-section" style="grid-column:1/-1;">
               <div class="cs-head">會員專區顯示設定</div>
@@ -1154,6 +1172,13 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
                   <textarea class="finput" id="c-msg_min_hours_server" rows="2" style="resize:vertical;" placeholder="此會議室最少需預約 {min} 小時，目前共選 {selected}"></textarea></div>
                 <div class="cs-field"><label class="cs-label">未達提前預約時間：彈窗</label>
                   <textarea class="finput" id="c-msg_advance_alert" rows="3" style="resize:vertical;" placeholder="此會議室需提前 {advance} 預約。&#10;最早可預約時段：{earliest}（台灣時間）"></textarea></div>
+                <p style="font-size:12px;color:var(--ink-60);margin:18px 0 10px;line-height:1.7;">以下為「防止零碎空檔」的訊息，另可使用：<code>{side}</code> 前／後、<code>{gap}</code> 剩下的空檔長度、<code>{suggest}</code> 建議時段（僅前台）。</p>
+                <div class="cs-field"><label class="cs-label">零碎空檔：送出時彈窗</label>
+                  <textarea class="finput" id="c-msg_fragment_alert" rows="5" style="resize:vertical;" placeholder="無法預約此時段&#10;&#10;時段 {start}–{end} 會讓{side}方只剩 {gap} 的空檔，&#10;每段最少需 {min} 小時，其他客人將無法預約。&#10;&#10;建議時段：{suggest}"></textarea></div>
+                <div class="cs-field"><label class="cs-label">零碎空檔：選取時段下方提示</label>
+                  <textarea class="finput" id="c-msg_fragment_warn" rows="2" style="resize:vertical;" placeholder="⚠ 此時段會讓{side}方只剩 {gap} 的空檔（每段最少需 {min} 小時）。建議時段：{suggest}"></textarea></div>
+                <div class="cs-field"><label class="cs-label">零碎空檔：系統回覆（後端檢查 / LINE）</label>
+                  <textarea class="finput" id="c-msg_fragment_server" rows="2" style="resize:vertical;" placeholder="時段 {start}–{end} 會讓{side}方只剩 {gap} 的空檔（每段最少需 {min} 小時），其他客人將無法預約。請調整開始時間，讓時段緊接在已預約時段或開放時間的前後。"></textarea></div>
               </div>
             </div>
           </div>
@@ -2602,6 +2627,17 @@ input[list]::-webkit-calendar-picker-indicator { display: none !important; }
       <div class="fg"><label>最低預約時數 <span>（0 = 不限）</span></label><div style="display:flex;align-items:center;gap:8px;"><input class="finput" type="number" id="rm-min-hours" placeholder="1" min="0" step="0.5" style="flex:1;"><span style="color:var(--ink-60);white-space:nowrap;">小時</span></div></div>
       <div class="fg"><label>清潔緩衝時間 <span>（每筆預約結束後保留的清潔時間，0 = 不限）</span></label><div style="display:flex;align-items:center;gap:8px;"><input class="finput" type="number" id="rm-cleaning-buffer" placeholder="0" min="0" step="5" style="flex:1;"><span style="color:var(--ink-60);white-space:nowrap;">分鐘</span></div></div>
       <div class="fg" style="grid-column:1/-1;">
+        <label>時段價格（新版前台）<span>（留空＝使用「內容編輯 → 時段方案」的價格）</span></label>
+        <div id="rm-block-prices" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px;margin-top:6px;"></div>
+      </div>
+      <div class="fg" style="grid-column:1/-1;">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <input type="checkbox" id="rm-prevent-fragment" style="width:16px;height:16px;cursor:pointer;accent-color:var(--teal);">
+          <label for="rm-prevent-fragment" style="font-weight:600;cursor:pointer;font-size:14px;">防止零碎空檔</label>
+        </div>
+        <div style="font-size:12px;color:var(--ink-60);margin-top:6px;line-height:1.6;">開啟後，客人選的時段若會讓前後剩下「不足最低預約時數」的空檔（例如最少 3 小時，卻只剩 1.5 小時），將無法送出，並提示建議時段，避免一天只能接一組客人。</div>
+      </div>
+      <div class="fg" style="grid-column:1/-1;">
         <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
           <input type="checkbox" id="rm-advance-enabled" style="width:16px;height:16px;cursor:pointer;accent-color:var(--teal);" onchange="toggleAdvanceMinutes()">
           <label for="rm-advance-enabled" style="font-weight:600;cursor:pointer;font-size:14px;">開啟最短提前預約時間限制</label>
@@ -3335,6 +3371,8 @@ function openRoomModal() {
   document.getElementById('rm-active').value = 'true';
   document.getElementById('rm-min-hours').value = '1';
   document.getElementById('rm-cleaning-buffer').value = '0';
+  document.getElementById('rm-prevent-fragment').checked = false;
+  renderRoomBlockPrices('');
   document.getElementById('rm-advance-enabled').checked = false;
   document.getElementById('rm-advance-wrap').style.display = 'none';
   document.getElementById('rm-advance-minutes').value = '';
@@ -3346,6 +3384,29 @@ function openRoomModal() {
   renderAmenities();
   document.getElementById('roomModalTitle').textContent = '新增會議室';
   document.getElementById('roomModal').classList.add('show');
+}
+
+// ── 空間自訂時段價格 ──
+async function renderRoomBlockPrices(raw) {
+  const wrap = document.getElementById('rm-block-prices'); if (!wrap) return;
+  let ov = {}; try { ov = raw ? JSON.parse(raw) : {}; } catch {}
+  const bp = ov.blocks || {}, cp = ov.combos || {};
+  let cfg; try { cfg = await (await fetch('/api/block-config')).json(); } catch { wrap.innerHTML = ''; return; }
+  const names = Object.fromEntries(cfg.blocks.map(b => [b.id, b.name]));
+  const cell = (label, key, val, ph) => `<div style="display:flex;flex-direction:column;gap:3px;"><span style="font-size:12px;color:var(--ink-60);">${label}</span>
+    <input class="finput" type="number" min="0" data-rbp="${key}" value="${val ?? ''}" placeholder="${ph}" style="padding:7px 10px;font-size:13px;"></div>`;
+  wrap.innerHTML =
+    cfg.blocks.map(b => cell(`${b.name} ${b.start}–${b.end}`, 'b:' + b.id, bp[b.id], b.price)).join('') +
+    cfg.combos.map((c, i) => cell(`${c.name}（${c.blocks.map(x => names[x] || x).join('＋')}）`, 'c:' + i, cp[String(i)], c.price)).join('');
+}
+function collectRoomBlockPrices() {
+  const out = { blocks: {}, combos: {} }; let any = false;
+  document.querySelectorAll('#rm-block-prices [data-rbp]').forEach(el => {
+    if (el.value === '') return;
+    const [t, k] = el.dataset.rbp.split(/:(.+)/);
+    (t === 'b' ? out.blocks : out.combos)[k] = parseInt(el.value) || 0; any = true;
+  });
+  return any ? JSON.stringify(out) : '';
 }
 
 function editRoom(id) {
@@ -3361,6 +3422,8 @@ function editRoom(id) {
   document.getElementById('rm-active').value = r.is_active ? 'true' : 'false';
   document.getElementById('rm-min-hours').value = r.min_hours !== undefined ? r.min_hours : 1;
   document.getElementById('rm-cleaning-buffer').value = r.cleaning_buffer !== undefined ? r.cleaning_buffer : 0;
+  document.getElementById('rm-prevent-fragment').checked = !!r.prevent_fragment;
+  renderRoomBlockPrices(r.block_prices || '');
   const _adv = r.advance_minutes || 0;
   document.getElementById('rm-advance-enabled').checked = _adv > 0;
   document.getElementById('rm-advance-wrap').style.display = _adv > 0 ? 'block' : 'none';
@@ -3429,6 +3492,8 @@ async function saveRoom() {
     is_active: document.getElementById('rm-active').value === 'true',
     min_hours: parseFloat(document.getElementById('rm-min-hours').value) || 0,
     cleaning_buffer: parseInt(document.getElementById('rm-cleaning-buffer').value) || 0,
+    prevent_fragment: document.getElementById('rm-prevent-fragment').checked,
+    block_prices: collectRoomBlockPrices(),
     advance_minutes: document.getElementById('rm-advance-enabled').checked
       ? (parseInt(document.getElementById('rm-advance-minutes').value) || 0) : 0,
     sort_order: parseInt(document.getElementById('rm-sort-order').value) || 0,
@@ -3499,6 +3564,61 @@ function getQuickReplies() {
   return result;
 }
 
+// ── 時段方案 ──
+let _bc = { title: '', desc: '', blocks: [], combos: [] };
+const _bcEsc = v => String(v ?? '').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+function bcRender(cfg) {
+  if (cfg) _bc = JSON.parse(JSON.stringify(cfg));
+  document.getElementById('bc-title').value = _bc.title || '';
+  document.getElementById('bc-desc').value = _bc.desc || '';
+  const inS = 'class="finput" style="padding:7px 10px;font-size:13px;"';
+  document.getElementById('bc-blocks').innerHTML = `
+    <div style="display:grid;grid-template-columns:90px 110px 110px 110px 40px;gap:8px;font-size:11px;color:var(--ink-60);margin-bottom:4px;"><span>名稱</span><span>開始</span><span>結束</span><span>價格 NT$</span><span></span></div>` +
+    _bc.blocks.map((b, i) => `
+    <div style="display:grid;grid-template-columns:90px 110px 110px 110px 40px;gap:8px;margin-bottom:6px;align-items:center;">
+      <input ${inS} data-bc="name" data-i="${i}" value="${_bcEsc(b.name)}" placeholder="早">
+      <input ${inS} type="time" data-bc="start" data-i="${i}" value="${_bcEsc(b.start)}">
+      <input ${inS} type="time" data-bc="end" data-i="${i}" value="${_bcEsc(b.end)}">
+      <input ${inS} type="number" min="0" data-bc="price" data-i="${i}" value="${_bcEsc(b.price)}">
+      <button type="button" class="btn btn-sm" style="background:#fff0ee;color:var(--red);border:1px solid #ffcdd2;" onclick="bcSync();_bc.blocks.splice(${i},1);_bc.combos.forEach(c=>c.blocks=c.blocks.filter(x=>x!=='${b.id}'));bcRender()">✕</button>
+    </div>`).join('');
+  document.getElementById('bc-combos').innerHTML = _bc.combos.map((c, i) => `
+    <div style="display:flex;gap:12px;margin-bottom:8px;align-items:center;flex-wrap:wrap;padding:8px 10px;border:1px solid var(--border);border-radius:8px;max-width:640px;">
+      <input class="finput" data-cc="name" data-i="${i}" value="${_bcEsc(c.name)}" placeholder="雙時段" style="width:120px;flex:none;padding:7px 10px;font-size:13px;">
+      ${_bc.blocks.map(b => `<label style="font-size:13px;display:flex;align-items:center;gap:4px;cursor:pointer;"><input type="checkbox" data-cc="blk" data-i="${i}" value="${b.id}" ${c.blocks.includes(b.id) ? 'checked' : ''}>${_bcEsc(b.name)}</label>`).join('')}
+      <span style="margin-left:auto;font-size:12px;color:var(--ink-60);">NT$</span>
+      <input class="finput" type="number" min="0" data-cc="price" data-i="${i}" value="${_bcEsc(c.price)}" style="width:100px;flex:none;padding:7px 10px;font-size:13px;">
+      <button type="button" class="btn btn-sm" style="background:#fff0ee;color:var(--red);border:1px solid #ffcdd2;" onclick="bcSync();_bc.combos.splice(${i},1);bcRender()">✕</button>
+    </div>`).join('') || '<div style="font-size:12px;color:var(--ink-60);">尚無組合優惠</div>';
+}
+function bcSync() {
+  _bc.title = document.getElementById('bc-title').value.trim();
+  _bc.desc = document.getElementById('bc-desc').value.trim();
+  document.querySelectorAll('[data-bc]').forEach(el => {
+    const b = _bc.blocks[+el.dataset.i]; if (!b) return;
+    b[el.dataset.bc] = el.dataset.bc === 'price' ? (parseInt(el.value) || 0) : el.value.trim();
+  });
+  _bc.combos.forEach(c => c.blocks = []);
+  document.querySelectorAll('[data-cc]').forEach(el => {
+    const c = _bc.combos[+el.dataset.i]; if (!c) return;
+    if (el.dataset.cc === 'blk') { if (el.checked) c.blocks.push(el.value); }
+    else c[el.dataset.cc] = el.dataset.cc === 'price' ? (parseInt(el.value) || 0) : el.value.trim();
+  });
+}
+function bcAddBlock() { bcSync(); _bc.blocks.push({ id: 'b' + Date.now().toString(36), name: '', start: '09:00', end: '12:00', price: 0 }); bcRender(); }
+function bcAddCombo() { bcSync(); _bc.combos.push({ name: '', blocks: [], price: 0 }); bcRender(); }
+function bcCollect() {
+  if (!document.getElementById('bc-blocks')) return null;
+  bcSync();
+  for (const b of _bc.blocks) {
+    if (!b.name || !b.start || !b.end) { toast('時段方案：每個時段都需填名稱、開始、結束', 'error'); return null; }
+  }
+  for (const c of _bc.combos) {
+    if (c.blocks.length < 2) { toast('時段方案：每個組合至少要勾選 2 個時段', 'error'); return null; }
+  }
+  return _bc;
+}
+
 // ── 會員專區各區塊顯示設定 ──
 const MEMBER_MODULE_DEFS = [
   { key: 'card',           name: '會員卡 / 條碼',     desc: '會員中心卡面、等級、條碼累點、導覽列條碼按鈕' },
@@ -3545,13 +3665,17 @@ async function loadContent() {
   try {
     const res = await fetch('/admin/api/site-content', { headers: H });
     const data = await res.json();
-    const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5','label_booked','label_cleaning','label_blocked','msg_min_hours_alert','msg_min_hours_warn','msg_min_hours_server','msg_advance_alert'];
+    const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5','label_booked','label_cleaning','label_blocked','msg_min_hours_alert','msg_min_hours_warn','msg_min_hours_server','msg_advance_alert','msg_fragment_alert','msg_fragment_warn','msg_fragment_server'];
     keys.forEach(k => { const el = document.getElementById(`c-${k}`); if (el && data[k] !== undefined) el.value = data[k]; });
     // 載入 toggle 開關
     setSwitchState('c-show_chat_widget', data.show_chat_widget !== '0');
     let _mm = {};
     try { _mm = JSON.parse(data.member_modules || '{}'); } catch {}
     renderMemberModules(_mm);
+    try {
+      const bc = data.block_config ? JSON.parse(data.block_config) : await (await fetch('/api/block-config')).json();
+      bcRender(bc);
+    } catch { bcRender(await (await fetch('/api/block-config')).json()); }
     setSwitchState('c-reg_show_email', data.reg_show_email !== '0');
     setSwitchState('c-reg_show_phone', data.reg_show_phone !== '0');
     // 載入快捷回覆按鈕
@@ -3570,7 +3694,7 @@ async function loadContent() {
 
 async function saveContent() {
   if (!_contentLoaded) { toast('設定尚未載入完成，請稍候再儲存', 'error'); return; }
-  const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5','label_booked','label_cleaning','label_blocked','msg_min_hours_alert','msg_min_hours_warn','msg_min_hours_server','msg_advance_alert'];
+  const keys = ['site_title','hero_title','hero_badge','site_subtitle','site_description','step1_title','step2_title','step3_title','service_hours','contact_phone','contact_email','footer_text','notice_1','notice_2','notice_3','notice_4','notice_5','label_booked','label_cleaning','label_blocked','msg_min_hours_alert','msg_min_hours_warn','msg_min_hours_server','msg_advance_alert','msg_fragment_alert','msg_fragment_warn','msg_fragment_server'];
   const payload = {};
   keys.forEach(k => { const el = document.getElementById(`c-${k}`); if (el) payload[k] = el.value.trim(); });
   // 儲存 toggle 開關
@@ -3581,6 +3705,8 @@ async function saveContent() {
   const cbChat = document.getElementById('c-show_chat_widget');
   if (cbChat) payload['show_chat_widget'] = cbChat.checked ? '1' : '0';
   payload['member_modules'] = JSON.stringify(getMemberModules());
+  const _bc = bcCollect();
+  if (_bc) payload['block_config'] = JSON.stringify(_bc); else return;
   payload['member_area_public'] = '0';   // 已由 member_modules 取代
   // 儲存快捷回覆按鈕
   payload['chat_quick_replies'] = JSON.stringify(getQuickReplies());
