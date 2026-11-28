@@ -45,6 +45,8 @@ ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'heif'}
 _MIME_EXT = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/gif': 'gif',
              'image/webp': 'webp', 'image/heic': 'heic', 'image/heif': 'heif'}
 CLOUDINARY_FOLDER = os.environ.get('CLOUDINARY_FOLDER', 'menyuyu')
+# LINE 聊天預約方式：block＝時段制（早／午／晚）；hourly＝按小時選時段
+LINE_BOOKING_MODE = os.environ.get('LINE_BOOKING_MODE', 'block').strip().lower()
 
 CORS(app)
 db = SQLAlchemy(app)
@@ -3902,6 +3904,16 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
             reply_line(rtok, [flex_input_date(sess.get('room_name', ''))])
             return True
 
+        if LINE_BOOKING_MODE == 'hourly':
+            # 按小時：顯示可預約的整點時段
+            booked = get_booked_slots(sess['room_id'], date_str)
+            _room_adv = int((Room.query.get(sess['room_id']) or Room()).advance_minutes or 0)
+            sess['step']  = 'select_slot'
+            sess['date']  = date_str
+            _save_sess(lu, sess)
+            reply_line(rtok, [flex_select_slot(
+                sess['room_name'], date_str, booked, sess['room_id'], _room_adv)])
+            return True
         # 時段制：改為選擇早／午／晚等時段（可複選）
         sess['step']   = 'select_blocks'
         sess['date']   = date_str
@@ -4076,78 +4088,80 @@ def _handle_booking_flow(uid: str, rtok: str, text: str, lu):
         return _line_submit_block_booking(uid, rtok, lu, sess)
 
     if step == 'confirm' and text == '確認送出預約':
-        # 最終衝突再確認（防止兩人同時搶同一時段）
-        if not check_availability(sess['room_id'], sess['date'],
-                                  sess['start_time'], sess['end_time']):
-            _clear_sess(lu)
-            reply_line(rtok, [flex_not_found(
-                '很抱歉，此時段剛被其他人預約',
-                '請重新開始預約，輸入「預約」繼續')])
-            return True
+        # 同一空間＋日期加鎖，防止 LINE 與網站同時搶同一時段
+        with _get_booking_lock(sess['room_id'], sess['date']):
+            # 最終衝突再確認（防止兩人同時搶同一時段）
+            if not check_availability(sess['room_id'], sess['date'],
+                                      sess['start_time'], sess['end_time']):
+                _clear_sess(lu)
+                reply_line(rtok, [flex_not_found(
+                    '很抱歉，此時段剛被其他人預約',
+                    '請重新開始預約，輸入「預約」繼續')])
+                return True
 
-        # 計算費用（含 VIP 鼎極卡自動折扣，與網頁預約一致）
-        sh, sm = map(int, sess['start_time'].split(':'))
-        eh, em = map(int, sess['end_time'].split(':'))
-        dur   = (eh * 60 + em - sh * 60 - sm) / 60
-        original = max(0, int(dur * sess.get('hourly_rate', 0)))
-        price = original
-        _cp_code, _cp_disc = '', 0
-        _vip_m = Member.query.filter_by(phone=sess['phone']).first() or \
-                 Member.query.filter_by(line_user_id=uid).first()
-        _vip_pct = (_vip_m.vip_discount or 0) if _vip_m else 0
-        if _vip_pct > 0:
-            _cp_disc = round(original * (1 - _vip_pct / 100))
-            price = max(0, price - _cp_disc)
-            _cp_code = f'VIP鼎極卡{_vip_pct}折'
+            # 計算費用（含 VIP 鼎極卡自動折扣，與網頁預約一致）
+            sh, sm = map(int, sess['start_time'].split(':'))
+            eh, em = map(int, sess['end_time'].split(':'))
+            dur   = (eh * 60 + em - sh * 60 - sm) / 60
+            original = max(0, int(dur * sess.get('hourly_rate', 0)))
+            price = original
+            _cp_code, _cp_disc = '', 0
+            _vip_m = Member.query.filter_by(phone=sess['phone']).first() or \
+                     Member.query.filter_by(line_user_id=uid).first()
+            _vip_pct = (_vip_m.vip_discount or 0) if _vip_m else 0
+            if _vip_pct > 0:
+                _cp_disc = round(original * (1 - _vip_pct / 100))
+                price = max(0, price - _cp_disc)
+                _cp_code = f'VIP鼎極卡{_vip_pct}折'
 
-        # 建立預約
-        booking = Booking(
-            booking_number  = generate_booking_number(),
-            room_id         = sess['room_id'],
-            customer_name   = sess['name'],
-            customer_phone  = sess['phone'],
-            customer_email  = sess['email'],
-            department      = '',
-            date            = sess['date'],
-            start_time      = sess['start_time'],
-            end_time        = sess['end_time'],
-            duration        = dur,
-            total_price     = price,
-            original_price  = original,
-            coupon_code     = _cp_code,
-            discount_amount = _cp_disc,
-            attendees       = 1,
-            purpose         = 'LINE 預約',
-            note            = '',
-            line_user_id    = uid,
-        )
-        db.session.add(booking)
-        # 綁定手機
-        lu.phone = sess['phone']
-        db.session.commit()
-        booking = Booking.query.get(booking.id)
-        # ★ 同步更新會員的 line_user_id
-        member = Member.query.filter_by(phone=sess['phone']).first()
-        if member and not member.line_user_id:
-            member.line_user_id = uid
+            # 建立預約
+            booking = Booking(
+                booking_number  = generate_booking_number(),
+                room_id         = sess['room_id'],
+                customer_name   = sess['name'],
+                customer_phone  = sess['phone'],
+                customer_email  = sess['email'],
+                department      = '',
+                date            = sess['date'],
+                start_time      = sess['start_time'],
+                end_time        = sess['end_time'],
+                duration        = dur,
+                total_price     = price,
+                original_price  = original,
+                coupon_code     = _cp_code,
+                discount_amount = _cp_disc,
+                attendees       = 1,
+                purpose         = 'LINE 預約',
+                note            = '',
+                line_user_id    = uid,
+            )
+            db.session.add(booking)
+            # 綁定手機
+            lu.phone = sess['phone']
             db.session.commit()
+            booking = Booking.query.get(booking.id)
+            # ★ 同步更新會員的 line_user_id
+            member = Member.query.filter_by(phone=sess['phone']).first()
+            if member and not member.line_user_id:
+                member.line_user_id = uid
+                db.session.commit()
             
-        _clear_sess(lu)
+            _clear_sess(lu)
 
-        # 通知
-        try:
-            reply_line(rtok, [flex_booking_confirm(booking)])
-            for aid in admin_line_ids():
-                push_line(aid, [flex_admin_notify(booking)])
-            if booking.customer_email:
-                room_name = booking.room.name if booking.room else '會議室'
-                send_email(booking.customer_email,
-                           f'【預約確認】{room_name} – {booking.date}',
-                           _booking_email_html(booking))
-            send_sms(booking.customer_phone, _booking_sms_body(booking))
-        except Exception as ne:
-            print(f'[LINE 預約通知錯誤] {ne}')
-        return True
+            # 通知
+            try:
+                reply_line(rtok, [flex_booking_confirm(booking)])
+                for aid in admin_line_ids():
+                    push_line(aid, [flex_admin_notify(booking)])
+                if booking.customer_email:
+                    room_name = booking.room.name if booking.room else '會議室'
+                    send_email(booking.customer_email,
+                               f'【預約確認】{room_name} – {booking.date}',
+                               _booking_email_html(booking))
+                send_sms(booking.customer_phone, _booking_sms_body(booking))
+            except Exception as ne:
+                print(f'[LINE 預約通知錯誤] {ne}')
+            return True
 
     return False  # 不在流程中
 
